@@ -3,6 +3,7 @@
 
 import { Theme, AppI18n, LayoutConstants, MountedDiskInfo } from "../theme.slint";
 import { ActionIcon } from "common.slint";
+import { CustomCheckBox } from "form_widgets.slint";
 
 export component MountDiskCard inherits Rectangle {
     in property <MountedDiskInfo> disk;
@@ -10,6 +11,7 @@ export component MountDiskCard inherits Rectangle {
     callback unmount_clicked(string);
     callback delete_clicked(string);
     callback mount_clicked(string);
+    callback toggle_startup(string);
 
     height: 48px;
     background: Theme.card_bg;
@@ -47,7 +49,7 @@ export component MountDiskCard inherits Rectangle {
                         spacing: 8px;
                         horizontal-stretch: 0;
                         Text {
-                            text: disk.mount_point;
+                            text: disk.startup_required && disk.name != "" ? disk.name : disk.mount_point;
                             font-size: 12px * LayoutConstants.font-scale;
                             font-weight: 500;
                             font-family: Theme.default_font;
@@ -71,6 +73,17 @@ export component MountDiskCard inherits Rectangle {
 
             // Spacer
             Rectangle { horizontal-stretch: 1; }
+
+            if disk.is_bare && disk.disk_type == "physical": VerticalLayout {
+                alignment: center;
+                CustomCheckBox {
+                    text: AppI18n.t("mount_disk.startup_required", [AppI18n.version]);
+                    checked: disk.startup_required;
+                    enabled: !root.busy;
+                    controlled: true;
+                    toggled => { root.toggle_startup(disk.mount_id); }
+                }
+            }
 
             // Mount time (before action icons)
             VerticalLayout {
@@ -175,6 +188,17 @@ export component MountDiskCard inherits Rectangle {
                 }
             }
 
+            if disk.is_bare && disk.disk_type == "physical": VerticalLayout {
+                alignment: center;
+                CustomCheckBox {
+                    text: AppI18n.t("mount_disk.startup_required", [AppI18n.version]);
+                    checked: disk.startup_required;
+                    enabled: !root.busy;
+                    controlled: true;
+                    toggled => { root.toggle_startup(disk.mount_id); }
+                }
+            }
+
             // Mount time (after actions, before spacer)
             VerticalLayout {
                 alignment: center;
@@ -202,7 +226,7 @@ export component MountDiskCard inherits Rectangle {
                         alignment: end;
                         horizontal-stretch: 0;
                         Text {
-                            text: disk.mount_point;
+                            text: disk.startup_required && disk.name != "" ? disk.name : disk.mount_point;
                             font-size: 12px * LayoutConstants.font-scale;
                             font-weight: 500;
                             font-family: Theme.default_font;

@@ -152,6 +152,23 @@ try {
     Wait-For 'the stopped instance and waiting state in the GUI' {
         (Find-GuiLabel 'Stopped') -and (Find-GuiLabel 'Waiting for the distribution to start')
     }
+
+    # This native fixture is WSL 1. The intentionally absent shared WSL 2
+    # disk must not interfere with its managed Start.
+    $null = New-Item -Path $settingsRoot -ItemType Directory -Force
+    @'
+[[disk]]
+record_id = "ci-missing-disk"
+disk_label = "Nonexistent CI disk"
+[disk.identity]
+partuuid = "fbb51a62-b931-4342-9fdc-3dee132b3491"
+uuid = "0d310417-d35b-4877-927c-91be06bf128d"
+filesystem = "btrfs"
+'@ | Set-Content -LiteralPath (Join-Path $settingsRoot 'startup-physical.toml') -Encoding ASCII
+    $answer = & $cliPath start $distro --json
+    if ($LASTEXITCODE -ne 0 -or ($answer | ConvertFrom-Json).status.actual -ne 'running') {
+        throw "WSL 1 was blocked by a shared WSL 2 startup disk: $answer"
+    }
 } finally {
     if ($guiProcess -and !$guiProcess.HasExited) { Stop-Process -Id $guiProcess.Id }
     Get-CimInstance Win32_Process -Filter "Name = 'wsl-pilot-gui.exe'" |

@@ -224,6 +224,25 @@ fn checked(output: std::process::Output, operation: &str) -> io::Result<std::pro
     )))
 }
 
+pub(super) async fn startup_block_inventory() -> io::Result<String> {
+    // Fixed, read-only system-distro query; does not start any user distribution.
+    let mut cmd = command()?;
+    cmd.args([
+        "--system",
+        "--user",
+        "root",
+        "--exec",
+        "lsblk",
+        "--json",
+        "--list",
+        "--paths",
+        "--output",
+        "NAME,PARTUUID,UUID,FSTYPE",
+    ]);
+    let result = checked(timed_output(cmd, 7).await?, "read physical disk identity")?;
+    decode_output(&result.stdout)
+}
+
 struct StartupMounts;
 
 impl super::startup_mounts::Ops for StartupMounts {
@@ -233,28 +252,13 @@ impl super::startup_mounts::Ops for StartupMounts {
     ) -> io::Result<super::startup_mounts::Probe> {
         // The WSL system distribution can inspect shared mounts without
         // booting the target distribution or invoking its login hook.
-        let mut cmd = command()?;
         if mount.physical_partuuid.is_some() {
-            // The WSL system distribution uses an unprivileged default UID.
-            // Select Linux root only for this fixed, read-only block query.
-            cmd.args([
-                "--system",
-                "--user",
-                "root",
-                "--exec",
-                "lsblk",
-                "--json",
-                "--list",
-                "--paths",
-                "--output",
-                "NAME,PARTUUID,UUID,FSTYPE",
-            ]);
-            let result = checked(timed_output(cmd, 7).await?, "read physical disk identity")?;
             return super::startup_mounts::physical_probe_result(
-                &decode_output(&result.stdout)?,
+                &startup_block_inventory().await?,
                 mount,
             );
         }
+        let mut cmd = command()?;
         cmd.args([
             "--system",
             "--exec",
@@ -347,15 +351,43 @@ pub(super) async fn ensure_explicit_physical(
     ensure_mount_requirements(&[requirement]).await
 }
 
-async fn ensure_startup_mounts(distro: &str) -> io::Result<()> {
+pub use super::startup_mounts::{GlobalPhysical, PhysicalIdentity};
+
+fn global_policy_path() -> io::Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| io::Error::other("missing Windows home folder"))?;
-    let config = crate::profile::config_dir(&home).join("startup-mounts.toml");
-    let bytes = match tokio::fs::read(config).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+    Ok(crate::profile::config_dir(&home).join("startup-physical.toml"))
+}
+
+pub fn global_physical_rules() -> io::Result<Vec<GlobalPhysical>> {
+    super::startup_mounts::read_global(&global_policy_path()?)
+}
+
+pub fn set_global_physical_rule(record_id: &str, rule: Option<GlobalPhysical>) -> io::Result<()> {
+    super::startup_mounts::write_global(&global_policy_path()?, record_id, rule)
+}
+
+pub async fn ensure_startup_mounts(distro: &str) -> io::Result<()> {
+    let path = global_policy_path()?;
+    let config = path.with_file_name("startup-mounts.toml");
+    let mounts = match tokio::fs::read(config).await {
+        Ok(bytes) => super::startup_mounts::required(&decode_output(&bytes)?, distro)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error),
     };
-    let mounts = super::startup_mounts::required(&decode_output(&bytes)?, distro)?;
+    let mounts = if tokio::fs::try_exists(&path).await? {
+        let version = super::disks::registered_version(distro)?;
+        if version == 1 {
+            mounts
+        } else {
+            let global =
+                tokio::task::spawn_blocking(move || super::startup_mounts::read_global(&path))
+                    .await
+                    .map_err(io::Error::other)??;
+            super::startup_mounts::for_version(mounts, &global, version)?
+        }
+    } else {
+        mounts
+    };
     ensure_mount_requirements(&mounts).await
 }
 

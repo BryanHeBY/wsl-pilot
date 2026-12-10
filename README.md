@@ -29,6 +29,16 @@ README I18N :  English | [简体中文](./manual/README_zh_CN.md) | [繁體中�
 
 ### Required disks before a Pilot-managed start
 
+For a disk already attached bare, open **Mount Disk**, check **Required at start** on its
+card, confirm the current disk label and choose its filesystem. Pilot stores the GPT
+partition identity plus the filesystem UUID and type as a shared requirement in
+the current profile's `startup-physical.toml`. All Pilot-managed WSL 2 starts wait
+for the verified attachment; WSL 1 does not use the shared policy. Previously recorded
+mounts are not automatically required. Clear the checkbox to remove the requirement
+without detaching the disk. Pilot does not grant elevation or install a privileged task
+when changing this setting. On machines that need an administrative pre-attach, run the
+mount-only helper below for the same Windows user login session.
+
 Create `startup-mounts.toml` in the same Windows profile directory as
 `instances.toml` (normally `%USERPROFILE%\.wsl-pilot`, or the existing
 `%USERPROFILE%\.wsldashboard` profile). Mark only disks that are required.

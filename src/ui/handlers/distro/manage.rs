@@ -10,6 +10,21 @@ use crate::ui::data::refresh_distros_ui;
 use crate::ui::handlers::instance;
 use crate::utils::system::copy_to_clipboard;
 
+fn show_launch_error(
+    window: slint::Weak<AppWindow>,
+    result: crate::wsl::models::WslCommandResult<String>,
+) {
+    if let Some(error) = result.error {
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = window.upgrade() {
+                app.set_show_vscode_startup(false);
+                app.set_current_message(error.into());
+                app.set_show_message_dialog(true);
+            }
+        });
+    }
+}
+
 pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc<Mutex<AppState>>) {
     // Handle message link click (supports clipboard copy when url is "clipboard")
     {
@@ -101,7 +116,7 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
                             proxy_exports = Some(exports);
                         }
                         
-                        let _ = executor.open_distro_terminal(&name, &working_dir, proxy_exports).await;
+                        show_launch_error(ah.clone(), executor.open_distro_terminal(&name, &working_dir, proxy_exports).await);
                     }
                 }
                 refresh_distros_ui(ah, as_ptr).await;
@@ -141,7 +156,7 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
                     if let Ok(app_state) = tokio::time::timeout(lock_timeout, as_ptr.lock()).await {
                         let executor = app_state.distro_manager.executor().clone();
                         drop(app_state);
-                        let _ = executor.open_distro_folder(&name).await;
+                        show_launch_error(ah.clone(), executor.open_distro_folder(&name).await);
                     }
                 }
                 refresh_distros_ui(ah, as_ptr).await;
@@ -187,7 +202,7 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
                         state.config_manager.get_instance_config(&name).vscode_dir
                     };
                     
-                    let _ = executor.open_distro_vscode(&name, &working_dir).await;
+                    show_launch_error(ah.clone(), executor.open_distro_vscode(&name, &working_dir).await);
                     refresh_distros_ui(ah, as_ptr).await;
 
                     slint::Timer::single_shot(std::time::Duration::from_secs(6), move || {

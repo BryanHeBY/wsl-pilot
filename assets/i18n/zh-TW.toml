@@ -641,6 +641,13 @@ task_started = "任務已啟動"
 querying_data = "資料查詢中，請稍後..."
 
 [mount_disk]
+startup_required = "啟動必需"
+startup_title = "設為 WSL 2 啟動必需磁碟"
+startup_hint = "請確認目前磁碟並選擇檔案系統。日後 Pilot 會先確認這塊磁碟，再啟動任何 WSL 2 發行版。此設定不會授予系統管理員權限。"
+startup_cancel = "取消"
+startup_enable = "設為必需"
+startup_error = "啟動磁碟"
+startup_remove_first = "請先取消這塊磁碟的啟動必需設定，再刪除記錄"
 mount_btn = "掛載磁碟"
 no_mounted = "沒有已掛載的磁碟"
 refresh = "重新整理"

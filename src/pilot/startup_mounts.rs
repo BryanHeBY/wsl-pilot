@@ -2,7 +2,7 @@
 
 //! Policy for explicitly required filesystems. Mount history is not a startup policy.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, io};
 
 #[derive(Debug, Deserialize)]
@@ -17,6 +17,8 @@ pub(super) struct Mount {
     pub physical_partuuid: Option<String>,
     pub partition: Option<u32>,
     pub filesystem: Option<String>,
+    #[serde(skip)]
+    await_shared_attach: bool,
 }
 
 #[derive(Deserialize)]
@@ -24,6 +26,157 @@ pub(super) struct Mount {
 struct Config {
     #[serde(default)]
     mount: Vec<Mount>,
+}
+
+/// Observed filesystem identity of a GPT partition in a shared physical disk.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalIdentity {
+    pub partuuid: String,
+    pub uuid: String,
+    pub filesystem: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalPhysical {
+    pub record_id: String,
+    pub disk_label: String,
+    pub identity: PhysicalIdentity,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct GlobalPolicy {
+    #[serde(default)]
+    disk: Vec<GlobalPhysical>,
+}
+
+fn invalid_global(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("startup-physical.toml: {what}"),
+    )
+}
+
+fn validate_global(entries: &[GlobalPhysical]) -> io::Result<()> {
+    let (mut records, mut partitions, mut filesystems) =
+        (HashSet::new(), HashSet::new(), HashSet::new());
+    for entry in entries {
+        let i = &entry.identity;
+        Mount::explicit_physical(&i.partuuid, &i.uuid, &i.filesystem)?;
+        if !token(&entry.record_id)
+            || entry.disk_label.is_empty()
+            || entry.disk_label.len() > 512
+            || entry.disk_label.chars().any(char::is_control)
+            || !records.insert(entry.record_id.to_ascii_lowercase())
+            || !partitions.insert(i.partuuid.to_ascii_lowercase())
+            || !filesystems.insert(i.uuid.to_ascii_lowercase())
+        {
+            return Err(invalid_global(
+                "invalid label or duplicate record, partition or filesystem",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_global(path: &std::path::Path) -> io::Result<Vec<GlobalPhysical>> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => {
+            let p: GlobalPolicy =
+                toml::from_str(&contents).map_err(|e| invalid_global(&e.to_string()))?;
+            validate_global(&p.disk)?;
+            Ok(p.disk)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn write_global(
+    path: &std::path::Path,
+    record_id: &str,
+    replacement: Option<GlobalPhysical>,
+) -> io::Result<()> {
+    use std::io::Write;
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| io::Error::other("global disk policy lock failed"))?;
+    if !token(record_id)
+        || replacement
+            .as_ref()
+            .is_some_and(|r| r.record_id != record_id)
+    {
+        return Err(invalid_global("invalid disk record identity"));
+    }
+    let mut disk = read_global(path)?;
+    if let Some(existing) = disk.iter().position(|e| e.record_id == record_id) {
+        disk.remove(existing);
+    } else if replacement.is_none() {
+        return Ok(());
+    }
+    disk.extend(replacement);
+    validate_global(&disk)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid_global("missing profile directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let bytes = toml::to_string_pretty(&GlobalPolicy { disk }).map_err(io::Error::other)?;
+    file.write_all(bytes.as_bytes())?;
+    file.flush()?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(super) fn for_version(
+    mut per_distro: Vec<Mount>,
+    global: &[GlobalPhysical],
+    wsl_version: u32,
+) -> io::Result<Vec<Mount>> {
+    match wsl_version {
+        1 => return Ok(per_distro),
+        2 => {}
+        _ => return Err(invalid_global("unknown WSL distribution version")),
+    }
+    for entry in global {
+        let id = &entry.identity;
+        let same_partition = per_distro.iter_mut().find(|m| {
+            m.physical_partuuid
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&id.partuuid))
+        });
+        if let Some(mount) = same_partition {
+            if mount.uuid.eq_ignore_ascii_case(&id.uuid)
+                && mount
+                    .filesystem
+                    .as_deref()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case(&id.filesystem))
+            {
+                mount.await_shared_attach = true;
+                continue;
+            }
+            return Err(invalid_global(
+                "global and instance filesystem identities conflict",
+            ));
+        }
+        if per_distro
+            .iter()
+            .any(|m| m.uuid.eq_ignore_ascii_case(&id.uuid))
+        {
+            return Err(invalid_global(
+                "global and instance entries share a conflicting filesystem UUID",
+            ));
+        }
+        let mut mount = Mount::explicit_physical(&id.partuuid, &id.uuid, &id.filesystem)?;
+        mount.name.clone_from(&entry.disk_label);
+        mount.await_shared_attach = true;
+        per_distro.push(mount);
+    }
+    Ok(per_distro)
 }
 
 fn invalid(what: &str) -> io::Error {
@@ -121,6 +274,7 @@ impl Mount {
             physical_partuuid: Some(partuuid.into()),
             partition: None,
             filesystem: Some(fs.into()),
+            await_shared_attach: false,
         })
     }
 
@@ -185,18 +339,13 @@ struct BlockDevice {
     fstype: Option<String>,
 }
 
-pub(super) fn physical_probe_result(stdout: &str, mount: &Mount) -> io::Result<Probe> {
+fn read_block_inventory(stdout: &str) -> io::Result<BlockInventory> {
     let inventory: BlockInventory = serde_json::from_str(stdout).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid WSL block inventory: {e}"),
         )
     })?;
-    let (Some(partuuid), Some(fs)) = (&mount.physical_partuuid, &mount.filesystem) else {
-        return Err(invalid(
-            "physical verification requires partition GUID and filesystem",
-        ));
-    };
     if inventory.blockdevices.is_empty()
         || inventory
             .blockdevices
@@ -208,10 +357,63 @@ pub(super) fn physical_probe_result(stdout: &str, mount: &Mount) -> io::Result<P
             "WSL block inventory is empty or contains invalid device paths",
         ));
     }
+    Ok(inventory)
+}
+
+pub(super) fn physical_choices(
+    stdout: &str,
+    allowed: &[String],
+) -> io::Result<Vec<PhysicalIdentity>> {
+    let inventory = read_block_inventory(stdout)?;
+    let mut result = Vec::new();
+    for disk in &inventory.blockdevices {
+        let (Some(partuuid), Some(uuid), Some(filesystem)) =
+            (&disk.partuuid, &disk.uuid, &disk.fstype)
+        else {
+            continue;
+        };
+        if !allowed.iter().any(|x| x.eq_ignore_ascii_case(partuuid))
+            || Mount::explicit_physical(partuuid, uuid, filesystem).is_err()
+        {
+            continue;
+        }
+        if physical_probe_result_in(&inventory, partuuid, uuid, filesystem) == Probe::Ready {
+            result.push(PhysicalIdentity {
+                partuuid: partuuid.to_ascii_lowercase(),
+                uuid: uuid.clone(),
+                filesystem: filesystem.clone(),
+            });
+        }
+    }
+    result.sort_by(|a, b| a.partuuid.cmp(&b.partuuid));
+    Ok(result)
+}
+
+pub(super) fn physical_probe_result(stdout: &str, mount: &Mount) -> io::Result<Probe> {
+    let inventory = read_block_inventory(stdout)?;
+    let (Some(partuuid), Some(fs)) = (&mount.physical_partuuid, &mount.filesystem) else {
+        return Err(invalid(
+            "physical verification requires partition GUID and filesystem",
+        ));
+    };
+    Ok(physical_probe_result_in(
+        &inventory,
+        partuuid,
+        &mount.uuid,
+        fs,
+    ))
+}
+
+fn physical_probe_result_in(
+    inventory: &BlockInventory,
+    partuuid: &str,
+    uuid: &str,
+    fs: &str,
+) -> Probe {
     let with_uuid = |disk: &BlockDevice| {
         disk.uuid
             .as_deref()
-            .is_some_and(|id| id.eq_ignore_ascii_case(&mount.uuid))
+            .is_some_and(|id| id.eq_ignore_ascii_case(uuid))
     };
     let mut matches = inventory.blockdevices.iter().filter(|disk| {
         disk.partuuid
@@ -219,12 +421,12 @@ pub(super) fn physical_probe_result(stdout: &str, mount: &Mount) -> io::Result<P
             .is_some_and(|id| id.eq_ignore_ascii_case(partuuid))
     });
     let Some(disk) = matches.next() else {
-        return Ok(if inventory.blockdevices.iter().any(with_uuid) {
+        return if inventory.blockdevices.iter().any(with_uuid) {
             // A different device already owns the UUID used by the distro's fstab.
             Probe::Wrong
         } else {
             Probe::Missing
-        });
+        };
     };
     let is_correct = matches.next().is_none()
         && with_uuid(disk)
@@ -238,11 +440,11 @@ pub(super) fn physical_probe_result(stdout: &str, mount: &Mount) -> io::Result<P
             .filter(|d| with_uuid(d))
             .count()
             == 1;
-    Ok(if is_correct {
+    if is_correct {
         Probe::Ready
     } else {
         Probe::Wrong
-    })
+    }
 }
 
 pub(super) trait Ops: Sync {
@@ -284,8 +486,23 @@ pub(super) async fn ensure(mounts: &[Mount], ops: &impl Ops) -> io::Result<()> {
             // A separately authorized process may have attached the exact disk
             // while our attempt was denied or racing. Only a fresh positive
             // GPT+filesystem proof is sufficient; do not attach again or detach.
-            if mount.physical_partuuid.is_some() && matches!(verify().await, Ok(Probe::Ready)) {
-                continue;
+            if mount.physical_partuuid.is_some() {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+                let proven = loop {
+                    match verify().await {
+                        Ok(Probe::Ready) => break true,
+                        Ok(Probe::Missing)
+                            if mount.await_shared_attach
+                                && tokio::time::Instant::now() < deadline =>
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                        }
+                        _ => break false,
+                    }
+                };
+                if proven {
+                    continue;
+                }
             }
             return Err(io::Error::new(
                 error.kind(),
@@ -526,5 +743,123 @@ mod tests {
         let f = fake(vec![Probe::Missing], None);
         assert!(ensure(&config, &f).await.is_err());
         assert_eq!(*f.1.lock().unwrap(), ["probe"]);
+    }
+
+    fn shared_disk(record: &str) -> GlobalPhysical {
+        GlobalPhysical {
+            record_id: record.into(),
+            disk_label: "Shared disk".into(),
+            identity: PhysicalIdentity {
+                partuuid: PART.into(),
+                uuid: FS.into(),
+                filesystem: "btrfs".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn shared_scope_is_wsl2_only_and_does_not_replace_instance_rules() {
+        let shared = [shared_disk("disk_a")];
+        assert!(for_version(Vec::new(), &shared, 1).unwrap().is_empty());
+        assert!(for_version(Vec::new(), &shared, 3).is_err());
+        for name in ["Arch", "Ubuntu"] {
+            let existing = required(ONE, name).unwrap();
+            let expected = existing.len() + 1;
+            let result = for_version(existing, &shared, 2).unwrap();
+            assert_eq!(result.len(), expected);
+            assert_eq!(
+                result.last().unwrap().physical_partuuid.as_deref(),
+                Some(PART)
+            );
+        }
+    }
+
+    #[test]
+    fn shared_and_scoped_copy_of_same_identity_is_checked_once() {
+        let shared = [shared_disk("disk_a")];
+        let scoped = required(&physical_config(), "Arch").unwrap();
+        assert_eq!(for_version(scoped, &shared, 2).unwrap().len(), 1);
+        let mut conflict = shared;
+        conflict[0].identity.filesystem = "ext4".into();
+        let scoped = required(&physical_config(), "Arch").unwrap();
+        assert!(for_version(scoped, &conflict, 2).is_err());
+    }
+
+    #[test]
+    fn explicit_switch_round_trips_and_duplicate_does_not_destroy_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("startup-physical.toml");
+        assert!(read_global(&path).unwrap().is_empty());
+        write_global(&path, "disk_a", None).unwrap();
+        assert!(!path.exists());
+        let original = shared_disk("disk_a");
+        write_global(&path, "disk_a", Some(original.clone())).unwrap();
+        assert_eq!(read_global(&path).unwrap(), [original.clone()]);
+        assert!(write_global(&path, "disk_b", Some(shared_disk("disk_b"))).is_err());
+        assert_eq!(read_global(&path).unwrap(), [original]);
+        write_global(&path, "disk_a", None).unwrap();
+        assert!(read_global(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn selection_never_promotes_a_different_or_ambiguous_partition() {
+        let row = |path: &str, part: &str, uuid: &str| serde_json::json!({"name":path, "partuuid":part, "uuid":uuid, "fstype":"btrfs"});
+        let allowed = vec![PART.to_owned()];
+        let json = |items| serde_json::json!({"blockdevices":items}).to_string();
+        let matching = row("/dev/sda1", PART, FS);
+        let other = row("/dev/sdb1", "11111111-2222-3333-4444-555555555555", "5678");
+        let copied = row("/dev/sdb2", "11111111-2222-3333-4444-555555555556", FS);
+        let choices = physical_choices(&json(vec![matching.clone(), other]), &allowed).unwrap();
+        assert_eq!(choices, vec![shared_disk("disk_a").identity]);
+        assert!(
+            physical_choices(&json(vec![matching, copied]), &allowed)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_gate_allows_a_separate_helper_to_finish_without_a_second_attach() {
+        let policy = for_version(Vec::new(), &[shared_disk("disk_a")], 2).unwrap();
+        let ready = fake(
+            vec![Probe::Missing, Probe::Missing, Probe::Ready],
+            Some(io::ErrorKind::PermissionDenied),
+        );
+        ensure(&policy, &ready).await.unwrap();
+        assert_eq!(
+            *ready.1.lock().unwrap(),
+            ["probe", "attach", "probe", "probe"]
+        );
+        let wrong = fake(
+            vec![Probe::Missing, Probe::Wrong],
+            Some(io::ErrorKind::PermissionDenied),
+        );
+        assert!(ensure(&policy, &wrong).await.is_err());
+        assert_eq!(*wrong.1.lock().unwrap(), ["probe", "attach", "probe"]);
+    }
+
+    #[tokio::test]
+    async fn two_serialized_instance_starts_need_only_one_physical_attachment() {
+        let global = [shared_disk("disk_a")];
+        let arch = for_version(required("", "Arch").unwrap(), &global, 2).unwrap();
+        let ubuntu = for_version(required("", "Ubuntu").unwrap(), &global, 2).unwrap();
+        let state = fake(vec![Probe::Missing, Probe::Ready, Probe::Ready], None);
+        let lock = tokio::sync::Mutex::new(());
+        let both = tokio::join!(
+            async {
+                let _guard = lock.lock().await;
+                ensure(&arch, &state).await
+            },
+            async {
+                let _guard = lock.lock().await;
+                ensure(&ubuntu, &state).await
+            }
+        );
+        both.0.unwrap();
+        both.1.unwrap();
+        assert_eq!(
+            *state.1.lock().unwrap(),
+            ["probe", "attach", "probe", "probe"]
+        );
     }
 }

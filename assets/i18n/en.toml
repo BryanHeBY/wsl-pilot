@@ -687,6 +687,13 @@ task_started = "Task started"
 querying_data = "Querying data, please wait..."
 
 [mount_disk]
+startup_required = "Required at start"
+startup_title = "Require shared disk at WSL 2 startup"
+startup_hint = "Confirm this disk and select a filesystem. WSL Pilot will wait for it before starting any WSL 2 distribution. This does not grant administrator permissions."
+startup_cancel = "Cancel"
+startup_enable = "Require disk"
+startup_error = "Startup disk"
+startup_remove_first = "Clear the startup requirement before removing this disk"
 mount_btn = "Mount Disk"
 no_mounted = "No mounted disks"
 refresh = "Refresh"

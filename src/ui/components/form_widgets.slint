@@ -181,6 +181,7 @@ export component CustomCheckBox inherits Rectangle {
     in-out property <bool> checked;
     in property <string> text;
     in property <bool> enabled: true;
+    in property <bool> controlled: false;
     callback toggled;
     // height: 20px; // Removed fixed height to allow wrapping
     background: transparent;
@@ -262,7 +263,7 @@ export component CustomCheckBox inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         clicked => {
-            root.checked = !root.checked;
+            if !root.controlled { root.checked = !root.checked; }
             root.toggled();
         }
     }

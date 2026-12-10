@@ -14,6 +14,8 @@ export component MountDiskView inherits Rectangle {
     callback unmount_disk(string);
     callback delete_disk(string);
     callback mount_disk(string);
+    callback toggle_startup(string);
+    in property <bool> startup_busy: false;
 
     VerticalLayout {
         padding: 0px;
@@ -39,6 +41,8 @@ export component MountDiskView inherits Rectangle {
                     // Mounted disk list
                     for disk in root.mounted_disks: MountDiskCard {
                         disk: disk;
+                        busy: root.startup_busy;
+                        toggle_startup(id) => { root.toggle_startup(id); }
                         unmount_clicked(path) => {
                             root.unmount_disk(path);
                         }

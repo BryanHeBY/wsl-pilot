@@ -662,6 +662,13 @@ task_started = "任务已启动"
 querying_data = "数据查询中，请稍后..."
 
 [mount_disk]
+startup_required = "启动必需"
+startup_title = "设为 WSL 2 启动必需盘"
+startup_hint = "请确认当前磁盘并选择文件系统。以后 Pilot 会先确认这块盘，再启动任何 WSL 2 发行版。此设置不会授予管理员权限。"
+startup_cancel = "取消"
+startup_enable = "设为必需"
+startup_error = "启动磁盘"
+startup_remove_first = "请先取消这块盘的启动必需设置，再删除记录"
 mount_btn = "挂载磁盘"
 no_mounted = "没有已挂载的磁盘"
 refresh = "刷新"

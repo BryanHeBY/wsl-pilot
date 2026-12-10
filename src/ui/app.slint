@@ -35,6 +35,7 @@ import { SchedulerView } from "views/scheduler_view.slint";
 import { SchedulerDialog } from "components/dialogs/scheduler_dialog.slint";
 import { MountDiskView } from "views/mount_disk_view.slint";
 import { MountDiskDialog } from "components/dialogs/mount_disk_dialog.slint";
+import { StartupPhysicalDialog } from "components/dialogs/startup_physical_dialog.slint";
 import { SettingsView } from "views/settings/mod.slint";
 import { AboutView } from "views/about_view.slint";
 import { DonateView } from "views/donate_view.slint";
@@ -285,6 +286,10 @@ export component AppWindow inherits Window {
     in property <[PhysicalDiskInfo]> mount_disk_physical_disks: [];
     in property <[string]> mount_disk_physical_disk_texts: [];
     in property <[MountedDiskInfo]> mount_disk_mounted_list: [];
+    in property <bool> startup_physical_busy: false;
+    in property <bool> startup_physical_open: false;
+    in property <string> startup_physical_label: "";
+    in property <[string]> startup_physical_choices: [];
     in property <string> mount_disk_error: "";
     in-out property <bool> show_mount_disk_dialog: false;
     in-out property <int> mount_disk_dialog_tab: 0;
@@ -500,6 +505,9 @@ export component AppWindow inherits Window {
     callback mount_disk_unmount_from_list(string);
     callback mount_disk_delete_from_list(string);
     callback mount_disk_mount_from_list(string);
+    callback mount_disk_toggle_startup(string);
+    callback mount_disk_confirm_startup(int);
+    callback mount_disk_cancel_startup();
     callback confirm_mount_restart();
     callback cancel_mount_restart();
 
@@ -867,6 +875,8 @@ export component AppWindow inherits Window {
                                 z: 9;
                                 x: selected_tab == 5 ? 0px : 10000px;
                                 mounted_disks: root.mount_disk_mounted_list;
+                                startup_busy: root.startup_physical_busy;
+                                toggle_startup(id) => { root.mount_disk_toggle_startup(id); }
                                 open_mount_dialog => {
                                     root.open_mount_disk_dialog();
                                 }
@@ -1564,6 +1574,15 @@ export component AppWindow inherits Window {
         open_mount_help_url => {
             root.mount_disk_open_help_url();
         }
+    }
+
+    if root.startup_physical_open: StartupPhysicalDialog {
+        z: 101;
+        disk_label: root.startup_physical_label;
+        choices: root.startup_physical_choices;
+        busy: root.startup_physical_busy;
+        confirm(index) => { root.mount_disk_confirm_startup(index); }
+        cancel => { root.mount_disk_cancel_startup(); }
     }
 
     // Toast notification (on top of all dialogs)

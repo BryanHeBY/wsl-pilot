@@ -285,7 +285,7 @@ fn resolve_startup_disk(inventory: &StartupPhysicalInventory, guid: &str) -> io:
 pub(super) use windows_backend::attach_startup_physical;
 
 #[cfg(windows)]
-pub use windows_backend::execute;
+pub use windows_backend::{execute, startup_physical_choices};
 
 #[cfg(windows)]
 mod windows_backend {
@@ -523,6 +523,59 @@ Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $rows -Compress
             return Err(command_error(operation, &output));
         }
         Ok(())
+    }
+
+    /// Correlate the currently selected Windows disk and attached WSL partition by GPT GUID.
+    /// The disk label and identity are shown before confirmation; this never attaches a disk.
+    pub async fn startup_physical_choices(
+        number: u32,
+    ) -> io::Result<(String, Vec<super::super::startup_mounts::PhysicalIdentity>)> {
+        let system = system_dir()?;
+        let snapshot: StartupPhysicalInventory =
+            inventory(&system, STARTUP_PHYSICAL_INVENTORY).await?;
+        authorize_physical_target(&snapshot.disks, number)?;
+        let disk = snapshot
+            .disks
+            .iter()
+            .find(|disk| disk.number == number)
+            .ok_or_else(|| invalid("the selected physical disk no longer exists"))?;
+        let label = format!(
+            "{} (Disk {number})",
+            disk.model.as_deref().unwrap_or("Physical disk").trim()
+        );
+        let mut allowed = Vec::new();
+        for p in snapshot
+            .partitions
+            .iter()
+            .filter(|p| p.disk_number == number)
+        {
+            let Some(id) = p.gpt_guid.as_deref() else {
+                continue;
+            };
+            let id = id
+                .strip_prefix('{')
+                .and_then(|id| id.strip_suffix('}'))
+                .unwrap_or(id);
+            if super::super::startup_mounts::gpt_guid(id) {
+                if resolve_startup_disk(&snapshot, id)? != number {
+                    return Err(invalid("the selected physical disk changed"));
+                }
+                allowed.push(id.to_owned());
+            }
+        }
+        if allowed.is_empty() {
+            return Err(invalid(
+                "the selected physical disk has no verified GPT partition",
+            ));
+        }
+        let stdout = super::super::wsl::startup_block_inventory().await?;
+        let choices = super::super::startup_mounts::physical_choices(&stdout, &allowed)?;
+        if choices.is_empty() {
+            return Err(invalid(
+                "attach this disk bare before selecting a filesystem for startup",
+            ));
+        }
+        Ok((label, choices))
     }
 
     pub(in crate::pilot) async fn attach_startup_physical(guid: &str) -> io::Result<()> {

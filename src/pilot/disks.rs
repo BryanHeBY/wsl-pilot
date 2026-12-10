@@ -86,7 +86,11 @@ pub fn registered_wsl2_disk(distro: &str) -> io::Result<PathBuf> {
     registered_disk_impl(distro, true)
 }
 
-fn require_version_2(key: HKEY, subkey: PCWSTR) -> io::Result<()> {
+pub(super) fn registered_version(distro: &str) -> io::Result<u32> {
+    with_registration(distro, registration_version)
+}
+
+fn registration_version(key: HKEY, subkey: PCWSTR) -> io::Result<u32> {
     let mut version: u32 = 0;
     let mut size = std::mem::size_of_val(&version) as u32;
     // SAFETY: the registered key and subkey are valid for this call,
@@ -104,16 +108,52 @@ fn require_version_2(key: HKEY, subkey: PCWSTR) -> io::Result<()> {
     }
     .ok()
     .map_err(io::Error::other)?;
-    if version != 2 || size != std::mem::size_of_val(&version) as u32 {
+    if size != std::mem::size_of_val(&version) as u32 {
         return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "disk compaction requires WSL 2",
+            io::ErrorKind::InvalidData,
+            "invalid WSL version size",
         ));
     }
-    Ok(())
+    Ok(version)
 }
 
 fn registered_disk_impl(distro: &str, require_wsl2: bool) -> io::Result<PathBuf> {
+    with_registration(distro, |key, subkey| {
+        if require_wsl2 && registration_version(key, subkey)? != 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "disk compaction requires WSL 2",
+            ));
+        }
+        let base = PathBuf::from(value(key, subkey, w!("BasePath"))?);
+        let disk_name =
+            value(key, subkey, w!("VhdFileName")).unwrap_or_else(|_| "ext4.vhdx".to_owned());
+        let mut parts = Path::new(&disk_name).components();
+        if !base.is_absolute()
+            || !matches!(parts.next(), Some(Component::Normal(_)))
+            || parts.next().is_some()
+        {
+            return Err(io::Error::other("invalid WSL disk registration"));
+        }
+        let path = base.join(disk_name);
+        if path
+            .extension()
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("vhdx"))
+            || !path.is_file()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "registered WSL 2 VHDX was not found",
+            ));
+        }
+        Ok(path)
+    })
+}
+
+fn with_registration<T>(
+    distro: &str,
+    read: impl FnOnce(HKEY, PCWSTR) -> io::Result<T>,
+) -> io::Result<T> {
     let mut key = HKEY::default();
     // SAFETY: the path is NUL-terminated and the destination is writable.
     unsafe {
@@ -156,31 +196,7 @@ fn registered_disk_impl(distro: &str, require_wsl2: bool) -> io::Result<PathBuf>
         {
             continue;
         }
-        if require_wsl2 {
-            require_version_2(key.0, key_name)?;
-        }
-        let base = PathBuf::from(value(key.0, key_name, w!("BasePath"))?);
-        let disk_name =
-            value(key.0, key_name, w!("VhdFileName")).unwrap_or_else(|_| "ext4.vhdx".to_owned());
-        let mut parts = Path::new(&disk_name).components();
-        if !base.is_absolute()
-            || !matches!(parts.next(), Some(Component::Normal(_)))
-            || parts.next().is_some()
-        {
-            return Err(io::Error::other("invalid WSL disk registration"));
-        }
-        let path = base.join(disk_name);
-        if path
-            .extension()
-            .is_none_or(|ext| !ext.eq_ignore_ascii_case("vhdx"))
-            || !path.is_file()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "registered WSL 2 VHDX was not found",
-            ));
-        }
-        return Ok(path);
+        return read(key.0, key_name);
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,

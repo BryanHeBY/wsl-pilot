@@ -247,7 +247,7 @@ impl<B: Backend> Actor<B> {
     async fn apply(&mut self, operation: Operation) -> io::Result<bool> {
         let mut saved = self.saved;
         match operation {
-            Operation::Start => self.start_instance(false).await?,
+            Operation::Start => self.start_instance(None).await?,
             Operation::Stop => self.stop().await?,
             Operation::Restart => self.restart().await?,
             Operation::Keepalive(enabled) => {
@@ -287,9 +287,7 @@ impl<B: Backend> Actor<B> {
                         "WSL operation in progress",
                     ));
                 }
-                saved.last_login = Some(session);
-                self.save(saved)?;
-                self.start_instance(true).await?;
+                self.start_instance(Some(session)).await?;
             }
             Operation::Status => {
                 self.status.actual = self.backend.observe().await;
@@ -374,7 +372,7 @@ impl<B: Backend> Actor<B> {
         Ok(())
     }
 
-    async fn start_instance(&mut self, login: bool) -> io::Result<()> {
+    async fn start_instance(&mut self, login_session: Option<i64>) -> io::Result<()> {
         if self.compaction.is_some() || self.saved.pending_stop {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -382,15 +380,15 @@ impl<B: Backend> Actor<B> {
             ));
         }
         self.status.actual = self.backend.observe().await;
-        if self.status.actual == Actual::Running && !login {
+        if self.status.actual == Actual::Running && login_session.is_none() {
             self.probe().await;
             return Ok(());
         }
 
-        self.start_checked(login).await
+        self.start_checked(login_session).await
     }
 
-    async fn start_checked(&mut self, login: bool) -> io::Result<()> {
+    async fn start_checked(&mut self, login_session: Option<i64>) -> io::Result<()> {
         self.status.compact_percent = None;
         self.status.compact_failed = false;
         self.status.operation = Activity::Starting;
@@ -399,7 +397,16 @@ impl<B: Backend> Actor<B> {
             self.status.operation = Activity::Idle;
             return Err(error);
         }
-        let result = self.backend.start(login).await;
+        if let Some(session) = login_session
+            && let Err(error) = self.save(Saved {
+                last_login: Some(session),
+                ..self.saved
+            })
+        {
+            self.status.operation = Activity::Idle;
+            return Err(error);
+        }
+        let result = self.backend.start(login_session.is_some()).await;
         self.probe().await;
         self.status.operation = Activity::Idle;
         result?;
@@ -424,7 +431,7 @@ impl<B: Backend> Actor<B> {
                 // This also disarms any scheduled keepalive recovery from
                 // the previous instance before starting it deliberately.
                 self.release().await?;
-                self.start_checked(false).await
+                self.start_checked(None).await
             }
             Actual::Running => {
                 self.status.operation = Activity::Stopping;
@@ -448,7 +455,7 @@ impl<B: Backend> Actor<B> {
         self.stop_inner(true).await?;
         // This verifies again after termination; the required mount could
         // disappear when the WSL instance (or its last user) exits.
-        self.start_checked(false).await.map_err(|error| {
+        self.start_checked(None).await.map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!("distribution stopped; subsequent start could not be confirmed: {error}"),
@@ -1125,7 +1132,13 @@ mod tests {
         assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
         assert_eq!(fake.spawns.load(Ordering::SeqCst), 0);
         fake.block_startup_mounts.store(false, Ordering::SeqCst);
-        client.apply(Operation::Start).await.unwrap();
+        // The failed preflight did not spend the login session's one start.
+        let logon = Operation::Logon {
+            session: 1,
+            legacy: true,
+        };
+        client.apply(logon).await.unwrap();
+        client.apply(logon).await.unwrap();
         assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
     }
 }

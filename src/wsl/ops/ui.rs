@@ -7,6 +7,9 @@ use crate::wsl::executor::WslCommandExecutor;
 use crate::wsl::models::WslCommandResult;
 
 pub async fn open_distro_folder(_executor: &WslCommandExecutor, distro_name: &str) -> WslCommandResult<String> {
+    if let Err(error) = wsl_pilot::pilot::wsl::ensure_startup_mounts(distro_name).await {
+        return WslCommandResult::error(String::new(), error.to_string());
+    }
     let path = format!(r"\\wsl$\{}", distro_name);
     task::spawn_blocking(move || {
         let mut command = std::process::Command::new("explorer.exe");
@@ -27,6 +30,9 @@ pub async fn open_distro_folder(_executor: &WslCommandExecutor, distro_name: &st
 }
 
 pub async fn open_distro_vscode(_executor: &WslCommandExecutor, distro_name: &str, working_dir: &str) -> WslCommandResult<String> {
+    if let Err(error) = wsl_pilot::pilot::wsl::ensure_startup_mounts(distro_name).await {
+        return WslCommandResult::error(String::new(), error.to_string());
+    }
     let remote_arg = format!("wsl+{}", distro_name);
     let dir = working_dir.to_string();
     task::spawn_blocking(move || {
@@ -80,6 +86,9 @@ pub async fn check_vscode_extension(_executor: &WslCommandExecutor) -> WslComman
 
 
 pub async fn open_distro_terminal(_executor: &WslCommandExecutor, distro_name: &str, working_dir: &str, proxy_exports: Option<Vec<(String, String)>>) -> WslCommandResult<String> {
+    if let Err(error) = wsl_pilot::pilot::wsl::ensure_startup_mounts(distro_name).await {
+        return WslCommandResult::error(String::new(), error.to_string());
+    }
     let name = distro_name.to_string();
     let cd_path = working_dir.to_string();
 
@@ -123,6 +132,9 @@ pub async fn open_distro_terminal(_executor: &WslCommandExecutor, distro_name: &
 }
 
 pub async fn open_distro_folder_path(_executor: &WslCommandExecutor, distro_name: &str, sub_path: &str) -> WslCommandResult<String> {
+    if let Err(error) = wsl_pilot::pilot::wsl::ensure_startup_mounts(distro_name).await {
+        return WslCommandResult::error(String::new(), error.to_string());
+    }
     let path = if sub_path == "~" {
         format!(r"\\wsl$\{}", distro_name)
     } else {
