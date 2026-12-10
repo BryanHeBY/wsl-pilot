@@ -18,47 +18,12 @@ unsafe impl Send for IconData {}
 unsafe impl Sync for IconData {}
 
 static ICON_CACHE: Lazy<Mutex<HashMap<String, IconData>>> = Lazy::new(|| Mutex::new(HashMap::new()));
-static DYNAMIC_ICON_MAP: Lazy<Mutex<HashMap<String, &'static str>>> = Lazy::new(|| Mutex::new(HashMap::new()));
-static PROBED_DISTROS: Lazy<Mutex<std::collections::HashSet<String>>> = Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
-static PENDING_PROBES: Lazy<Mutex<std::collections::HashSet<String>>> = Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
-
-pub fn is_distro_probed(name: &str) -> bool {
-    let probed = PROBED_DISTROS.lock().unwrap().contains(name);
-    let pending = PENDING_PROBES.lock().unwrap().contains(name);
-    probed || pending
-}
-
-pub fn mark_distro_probed(name: String) {
-    PENDING_PROBES.lock().unwrap().remove(&name);
-    PROBED_DISTROS.lock().unwrap().insert(name);
-}
-
-pub fn start_probing(name: String) -> bool {
-    let mut pending = PENDING_PROBES.lock().unwrap();
-    if pending.contains(&name) || PROBED_DISTROS.lock().unwrap().contains(&name) {
-        false
-    } else {
-        pending.insert(name);
-        true
-    }
-}
-
-
 
 pub fn get_initial(name: &str) -> String {
     name.chars().next().unwrap_or('?').to_uppercase().to_string()
 }
 
 pub fn map_name_to_icon_key(name: &str) -> Option<&'static str> {
-    // 1. Check dynamic map first
-    {
-        let dynamic_map = DYNAMIC_ICON_MAP.lock().unwrap();
-        if let Some(key) = dynamic_map.get(name) {
-            return Some(key);
-        }
-    }
-
-    // 2. Static mapping based on name
     let lower_name = name.to_lowercase();
     if lower_name.contains("ubuntu") { Some("ubuntu") }
     else if lower_name.contains("debian") { Some("debian") }
@@ -84,6 +49,39 @@ pub fn map_name_to_icon_key(name: &str) -> Option<&'static str> {
     else if lower_name.contains("slackware") { Some("slackware") }
     else if lower_name.contains("void") { Some("void") }
     else { None }
+}
+
+// Use only host-side registration metadata. An unrecognized import gets its
+// initial badge rather than executing a command in the distribution.
+pub fn registered_distro_icon(name: &str, package_family: Option<&str>) -> Option<&'static str> {
+    map_name_to_icon_key(name).or_else(|| package_family.and_then(map_name_to_icon_key))
+}
+
+#[cfg(test)]
+mod registered_icons {
+    use super::registered_distro_icon;
+
+    #[test]
+    fn named_distribution_uses_its_own_icon() {
+        assert_eq!(registered_distro_icon("Arch Work", None), Some("arch"));
+        assert_eq!(
+            registered_distro_icon("Renamed Debian", Some("CanonicalGroupLimited.Ubuntu_abc")),
+            Some("debian")
+        );
+    }
+
+    #[test]
+    fn known_package_family_can_identify_a_renamed_distribution() {
+        assert_eq!(
+            registered_distro_icon("Workspace", Some("CanonicalGroupLimited.Ubuntu_abc")),
+            Some("ubuntu")
+        );
+    }
+
+    #[test]
+    fn unknown_import_uses_the_initial_badge() {
+        assert_eq!(registered_distro_icon("PilotSmoke-123-1", None), None);
+    }
 }
 
 // Distro name -> icon background color (hex, used as the fill of the distro icon / initial badge).
@@ -123,11 +121,6 @@ pub fn map_name_to_color(name: &str) -> &'static str {
     else if lower_name.contains("slackware") { "#2E2E2E" }
     else if lower_name.contains("void") { "#478061" }
     else { "#6B7684" } // Distro not listed: neutral gray fallback
-}
-
-pub fn add_dynamic_mapping(distro_name: String, icon_key: &'static str) {
-    let mut dynamic_map = DYNAMIC_ICON_MAP.lock().unwrap();
-    dynamic_map.insert(distro_name, icon_key);
 }
 
 pub fn get_display_name(key: Option<&str>) -> String {

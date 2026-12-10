@@ -433,7 +433,7 @@ pub async fn refresh_distros_ui(app_handle: slint::Weak<AppWindow>, app_state: A
     });
 
     // Acquire all needed data under a single lock
-    let (distros, executor, is_manual_op) = {
+    let (distros, is_manual_op) = {
         let lock_timeout = std::time::Duration::from_millis(1000);
         match tokio::time::timeout(lock_timeout, app_state.lock()).await {
             Ok(app_state_lock) => {
@@ -455,7 +455,6 @@ pub async fn refresh_distros_ui(app_handle: slint::Weak<AppWindow>, app_state: A
                 });
                 (
                     distros,
-                    app_state_lock.distro_manager.executor().clone(),
                     app_state_lock.distro_manager.is_manual_operation(),
                 )
             }
@@ -490,6 +489,18 @@ pub async fn refresh_distros_ui(app_handle: slint::Weak<AppWindow>, app_state: A
             .map(|(distro, status)| (distro.clone(), compaction_card(*status, notices.get(distro))))
             .collect()
     };
+    // Refresh must be observational. A previous Running snapshot cannot prove
+    // that a subsequent `wsl -d ... cat /etc/os-release` will not boot a distro.
+    let package_families: std::collections::HashMap<_, _> =
+        crate::utils::registry::get_wsl_distros_from_reg().into_iter()
+            .map(|d| (d.name, d.package_family_name))
+            .collect();
+    let icon_for = |name: &str| {
+        crate::utils::icon_mapper::registered_distro_icon(
+            name,
+            package_families.get(name).map(String::as_str),
+        )
+    };
     let current_snapshot: Vec<DistroSnapshot> = distros.iter().map(|d| {
         let distro_notes = container.instances.get(&d.name).map(|c| c.distro_notes.clone()).unwrap_or_default();
         (
@@ -497,7 +508,7 @@ pub async fn refresh_distros_ui(app_handle: slint::Weak<AppWindow>, app_state: A
             format!("{:?}", d.status),
             format!("{:?}", d.version),
             d.is_default,
-            crate::utils::icon_mapper::map_name_to_icon_key(&d.name),
+            icon_for(&d.name),
             statuses.get(&d.name).copied().flatten(),
             distro_notes,
             compaction_cards[&d.name].clone(),
@@ -529,16 +540,8 @@ pub async fn refresh_distros_ui(app_handle: slint::Weak<AppWindow>, app_state: A
     let mut intermediate_distros = Vec::new();
     if data_changed {
         debug!("refresh_distros_ui: Data changed, proceeding with icon loading (count: {})", distros.len());
-        let mut needs_background_icon_check = Vec::new();
-
         for d in distros {
-            let icon_key: Option<&'static str> = crate::utils::icon_mapper::map_name_to_icon_key(&d.name);
-            
-            if icon_key.is_none() && d.status == wsl::models::WslStatus::Running {
-                 if !crate::utils::icon_mapper::is_distro_probed(&d.name) {
-                    needs_background_icon_check.push(d.name.clone());
-                 }
-            }
+            let icon_key = icon_for(&d.name);
 
             intermediate_distros.push((
                 d.name.clone(),
@@ -560,54 +563,6 @@ pub async fn refresh_distros_ui(app_handle: slint::Weak<AppWindow>, app_state: A
             ));
         }
 
-        // Trigger background icon check if needed
-        if !needs_background_icon_check.is_empty() {
-            let as_ptr = app_state.clone();
-            let exec = executor.clone();
-            tokio::spawn(async move {
-                let mut found_any = false;
-                for name in needs_background_icon_check {
-                    if !crate::utils::icon_mapper::start_probing(name.clone()) {
-                        continue; // Already probing or probed
-                    }
-                    
-                    let result = exec.execute_command(&["-d", &name, "--exec", "cat", "/etc/os-release"]).await;
-                    if result.success {
-                        // Mark as probed so we don't retry constantly even if we don't find a match
-                        crate::utils::icon_mapper::mark_distro_probed(name.clone());
-                        
-                        for line in result.output.lines() {
-                            let line = line.trim();
-                            if line.is_empty() { continue; }
-                            if let Some(eq_pos) = line.find('=') {
-                                let key = line[..eq_pos].trim().to_lowercase();
-                                let value = line[eq_pos + 1..].trim().trim_matches('"').trim();
-                                if !value.is_empty() {
-                                    match key.as_str() {
-                                        "id" | "id_like" | "name" | "pretty_name" => {
-                                            if let Some(icon_key) = crate::utils::icon_mapper::map_name_to_icon_key(value) {
-                                                crate::utils::icon_mapper::add_dynamic_mapping(name.clone(), icon_key);
-                                                found_any = true;
-                                                break;
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        // If failed, also mark as probed to avoid infinite retry loop if distro is temporarily broken
-                        // or we could retry with backoff, but for now safe approach:
-                         crate::utils::icon_mapper::mark_distro_probed(name.clone());
-                    }
-                }
-                if found_any {
-                    let state = as_ptr.lock().await;
-                    state.distro_manager.state_changed().notify_one();
-                }
-            });
-        }
     }
 
     static IS_UI_UPDATING: AtomicBool = AtomicBool::new(false);

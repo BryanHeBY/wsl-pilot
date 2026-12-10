@@ -132,7 +132,9 @@ try {
     if ($stopStatus.actual -ne 'stopped' -or $stopStatus.keepalive -ne 'waiting') {
         throw "Active stop did not confirm stopped/waiting: $stopReply"
     }
-    $observeUntil = [DateTime]::UtcNow.AddSeconds(5)
+    # Keep the GUI open for longer than one full periodic refresh. The
+    # fixture's custom name must not cause the GUI to boot it for an icon.
+    $observeUntil = [DateTime]::UtcNow.AddSeconds(8)
     try {
         Wait-For 'the distribution to stay stopped without rearming keepalive' {
             $status = Read-PilotStatus
