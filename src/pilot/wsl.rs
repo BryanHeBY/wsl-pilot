@@ -366,6 +366,20 @@ pub fn set_global_physical_rule(record_id: &str, rule: Option<GlobalPhysical>) -
     super::startup_mounts::write_global(&global_policy_path()?, record_id, rule)
 }
 
+async fn registered_execution_generation(distro: &str) -> io::Result<u32> {
+    // The registry's Version field identifies the rootfs format, not the
+    // execution generation. Only the WSL inventory's exact row can exempt
+    // WSL 1; unavailable or ambiguous inventory must block the start.
+    let names = registered_names().await?;
+    let mut list = command()?;
+    list.args(["--list", "--verbose"]);
+    let output = checked(
+        timed_output(list, 10).await?,
+        "list distribution generations",
+    )?;
+    super::distro_cli::execution_generation(&decode_output(&output.stdout)?, &names, distro)
+}
+
 pub async fn ensure_startup_mounts(distro: &str) -> io::Result<()> {
     let path = global_policy_path()?;
     let config = path.with_file_name("startup-mounts.toml");
@@ -375,7 +389,7 @@ pub async fn ensure_startup_mounts(distro: &str) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     let mounts = if tokio::fs::try_exists(&path).await? {
-        let version = super::disks::registered_version(distro)?;
+        let version = registered_execution_generation(distro).await?;
         if version == 1 {
             mounts
         } else {

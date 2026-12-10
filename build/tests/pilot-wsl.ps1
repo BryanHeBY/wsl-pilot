@@ -37,6 +37,26 @@ function Read-PilotStatus {
     ($reply | ConvertFrom-Json).status
 }
 
+function Assert-FixtureWsl1 {
+    $verboseList = & wsl.exe --list --verbose
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read runtime WSL generation.' }
+    # Windows PowerShell can preserve NULs from the native UTF-16 output.
+    $text = ($verboseList | Out-String).Replace([string][char]0, '').TrimStart([char]0xfeff)
+    $name = [regex]::Escape($distro)
+    $rows = [regex]::Matches($text, "(?m)^(?:\* |  )$name[ \t]{2,}\S[^\r\n]*[ \t]+(?<version>[0-9]+)[ \t]*\r?$")
+    $registration = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue |
+        ForEach-Object { Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue } |
+        Where-Object { $_.DistributionName -ceq $distro })
+    if ($registration.Count -eq 1) {
+        # Diagnostic only: unlike wsl --list --verbose, Version is not the runtime generation.
+        Write-Host "Fixture Lxss rootfs format Version=$($registration[0].Version), Flags=$($registration[0].Flags)"
+    }
+    if ($rows.Count -ne 1 -or $rows[0].Groups['version'].Value -ne '1') {
+        throw "Disposable fixture is not uniquely listed as WSL 1: $text"
+    }
+    Write-Host 'Fixture WSL runtime generation verified: 1'
+}
+
 function Wait-For([string]$description, [scriptblock]$check) {
     Write-Host "Checking $description"
     $deadline = [DateTime]::UtcNow.AddSeconds(75)
@@ -153,8 +173,9 @@ try {
         (Find-GuiLabel 'Stopped') -and (Find-GuiLabel 'Waiting for the distribution to start')
     }
 
-    # This native fixture is WSL 1. The intentionally absent shared WSL 2
-    # disk must not interfere with its managed Start.
+    # Prove the native fixture's runtime generation independently of Pilot.
+    # An intentionally absent shared WSL 2 disk must not block managed WSL 1 Start.
+    Assert-FixtureWsl1
     $null = New-Item -Path $settingsRoot -ItemType Directory -Force
     @'
 [[disk]]

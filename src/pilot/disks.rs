@@ -86,10 +86,7 @@ pub fn registered_wsl2_disk(distro: &str) -> io::Result<PathBuf> {
     registered_disk_impl(distro, true)
 }
 
-pub(super) fn registered_version(distro: &str) -> io::Result<u32> {
-    with_registration(distro, registration_version)
-}
-
+// This registry field describes root filesystem format, not WSL 1 vs WSL 2.
 fn registration_version(key: HKEY, subkey: PCWSTR) -> io::Result<u32> {
     let mut version: u32 = 0;
     let mut size = std::mem::size_of_val(&version) as u32;

@@ -150,6 +150,19 @@ fn exact<'a>(rows: &'a [DistroRow], name: &str) -> io::Result<&'a DistroRow> {
     })
 }
 
+/// Get the execution generation, not the registry's root filesystem format.
+pub(super) fn execution_generation(
+    output: &str,
+    names: &[String],
+    distro: &str,
+) -> io::Result<u32> {
+    let version = exact(&parse_verbose(output, names)?, distro)?.version;
+    match version {
+        1 | 2 => Ok(version),
+        _ => Err(malformed("unsupported WSL execution generation")),
+    }
+}
+
 fn new_name(rows: &[DistroRow], name: &str) -> io::Result<()> {
     validate_name(name)?;
     let folded = name.to_uppercase();
@@ -689,6 +702,26 @@ mod tests {
         assert!(new_name(&rows, "Fresh Arch").is_ok());
         assert!(parse_verbose("  NAME STATE VERSION\n  Ubuntu Pro Running 2\n", &names).is_err());
         assert!(parse_quiet("Arch\r\nArch\r\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_policy_uses_exact_cli_execution_generation_and_rejects_unverified() -> io::Result<()>
+    {
+        let names = parse_quiet("Pilot 零号\r\nPilot Lab\r\n")?;
+        let both = "  名称  状态  版本\r\n* Pilot 零号    未运行      1\r\n  Pilot Lab   Not Running   2\r\n";
+        assert_eq!(execution_generation(both, &names, "Pilot 零号")?, 1);
+        assert_eq!(execution_generation(both, &names, "Pilot Lab")?, 2);
+        assert!(execution_generation(both, &names, "pilot lab").is_err());
+        for invalid in [
+            "",
+            "  名称  状态  版本\n* Pilot 零号    未运行      1\n",
+            "  名称  状态  版本\n* Pilot 零号    未运行      1\n  Pilot Lab   未运行   3\n",
+            "  名称  状态  版本\n* Pilot 零号    未运行      1\n  Pilot Lab   未运行   ?\n",
+            "  名称  状态  版本\n* Pilot 零号    未运行      1\n  Pilot Lab   未运行   1\n  Pilot Lab   未运行   2\n",
+        ] {
+            assert!(execution_generation(invalid, &names, "Pilot Lab").is_err());
+        }
         Ok(())
     }
 
