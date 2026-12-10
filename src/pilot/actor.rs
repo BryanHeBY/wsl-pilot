@@ -114,6 +114,8 @@ pub fn start<B: Backend>(backend: Arc<B>, path: PathBuf, legacy_login: bool) -> 
         child: None,
         retry: None,
         failures: 0,
+        // A persisted incomplete Stop cannot prove the old session was reaped.
+        stop_requires_terminate: saved.pending_stop,
         compaction: None,
     };
     tokio::spawn(actor.run(requests));
@@ -133,6 +135,9 @@ struct Actor<B> {
     child: Option<(Session, Instant, bool)>,
     retry: Option<(Instant, bool)>,
     failures: u32,
+    // Native cleanup failed or was interrupted. The pending-stop journal
+    // keeps the barrier durable; an observation alone cannot clear it.
+    stop_requires_terminate: bool,
     compaction: Option<Compaction>,
 }
 
@@ -301,7 +306,10 @@ impl<B: Backend> Actor<B> {
 
     async fn probe(&mut self) {
         self.status.actual = self.backend.observe().await;
-        if self.saved.pending_stop && self.status.actual == Actual::Stopped {
+        if self.saved.pending_stop
+            && !self.stop_requires_terminate
+            && self.status.actual == Actual::Stopped
+        {
             let saved = Saved {
                 pending_stop: false,
                 ..self.saved
@@ -367,7 +375,7 @@ impl<B: Backend> Actor<B> {
         self.failures = 0;
         if let Some((child, _, _)) = self.child.take() {
             let _ = child.cancel.send(());
-            let _ = child.task.await.map_err(io::Error::other)?;
+            child.task.await.map_err(io::Error::other)??;
         }
         Ok(())
     }
@@ -484,7 +492,7 @@ impl<B: Backend> Actor<B> {
         // to finish ahead of any successor command.
         self.status.compact_percent = None;
         self.status.compact_failed = false;
-        let _ = self.release().await;
+        let release = self.release().await;
         let result = self.backend.terminate().await;
         self.status.actual = if strict && result.is_ok() {
             self.wait_for_stopped().await
@@ -492,16 +500,33 @@ impl<B: Backend> Actor<B> {
             self.backend.observe().await
         };
         self.status.operation = Activity::Idle;
+        if let Err(error) = release {
+            // The actor no longer owns a usable session handle. Keep the
+            // durable Stop intent; no tick may rearm from one list sample.
+            self.stop_requires_terminate = true;
+            return Err(error);
+        }
         if self.status.actual != Actual::Stopped {
             return result.and(Err(io::Error::other(
                 "Windows did not confirm the distribution stopped",
             )));
         }
+        let verdict = if strict || self.stop_requires_terminate {
+            result
+        } else {
+            // Preserve ordinary Stop idempotency for an already-stopped
+            // instance when our session is known reaped or there was none.
+            Ok(())
+        };
+        if self.stop_requires_terminate && verdict.is_err() {
+            return verdict;
+        }
         self.save(Saved {
             pending_stop: false,
             ..self.saved
         })?;
-        if strict { result } else { Ok(()) }
+        self.stop_requires_terminate = false;
+        verdict
     }
 
     async fn wait_for_stopped(&self) -> Actual {
@@ -572,6 +597,7 @@ mod tests {
         block_startup_mounts: AtomicBool,
         fail_stop: AtomicBool,
         observe_unknown: AtomicBool,
+        release_fault: AtomicUsize,
     }
 
     impl Backend for Fake {
@@ -598,13 +624,22 @@ mod tests {
             let (_ready, ready) = watch::channel(true);
             let crash = self.crash.clone();
             let live = self.live.clone();
+            let release_fault = self.release_fault.load(Ordering::SeqCst);
             let task = tokio::spawn(async move {
                 tokio::select! {
                     _ = cancelled => {}
                     _ = crash.notified() => {}
                 }
                 live.fetch_sub(1, Ordering::SeqCst);
-                Ok(())
+                match release_fault {
+                    1 => Err(io::Error::other("fixture wait I/O failed")),
+                    2 => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "fixture wait timed out",
+                    )),
+                    3 => panic!("fixture keepalive worker panic"),
+                    _ => Ok(()),
+                }
             });
             Ok(Session {
                 cancel,
@@ -847,6 +882,137 @@ mod tests {
         fake.running.store(true, Ordering::SeqCst);
         wait(&client, |s| s.keepalive == Keepalive::Running).await?;
         assert_eq!(fake.spawns.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reaped_or_absent_session_preserves_idempotent_stop() -> io::Result<()> {
+        for have_session in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("fixture");
+            let fake = Arc::new(Fake::default());
+            fake.running.store(have_session, Ordering::SeqCst);
+            let client = start(fake.clone(), path.clone(), false)?;
+            if have_session {
+                client.apply(Operation::Keepalive(true)).await?;
+                wait(&client, |s| s.keepalive == Keepalive::Running).await?;
+            }
+            fake.fail_stop.store(true, Ordering::SeqCst);
+            client.apply(Operation::Stop).await?;
+            assert_eq!(fake.live.load(Ordering::SeqCst), 0);
+            assert_eq!(client.subscribe().borrow().actual, Actual::Stopped);
+            assert!(!journal::read(&path, false)?.pending_stop);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_errors_never_ack_or_rearm_until_a_proven_stop_retry() -> io::Result<()> {
+        for (fault, error_kind) in [
+            (1, io::ErrorKind::Other),
+            (2, io::ErrorKind::TimedOut),
+            (3, io::ErrorKind::Other),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("fixture");
+            let fake = Arc::new(Fake::default());
+            fake.release_fault.store(fault, Ordering::SeqCst);
+            fake.running.store(true, Ordering::SeqCst);
+            let client = start(fake.clone(), path.clone(), false)?;
+            client.apply(Operation::Keepalive(true)).await?;
+            wait(&client, |s| s.keepalive == Keepalive::Running).await?;
+
+            assert_eq!(
+                client.apply(Operation::Stop).await.unwrap_err().kind(),
+                error_kind
+            );
+            // The terminate still happens and we sample Stopped, but that
+            // cannot hide a wait/worker error in the Stop result.
+            assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+            assert_eq!(client.subscribe().borrow().actual, Actual::Stopped);
+            assert!(journal::read(&path, false)?.pending_stop);
+
+            time::sleep(Duration::from_secs(8)).await;
+            assert!(journal::read(&path, false)?.pending_stop);
+            fake.running.store(true, Ordering::SeqCst);
+            time::sleep(Duration::from_secs(8)).await;
+            assert_eq!(fake.spawns.load(Ordering::SeqCst), 1);
+            assert!(client.apply(Operation::Start).await.is_err());
+
+            fake.fail_stop.store(true, Ordering::SeqCst);
+            assert_eq!(
+                client.apply(Operation::Stop).await.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(journal::read(&path, false)?.pending_stop);
+            fake.fail_stop.store(false, Ordering::SeqCst);
+            client.apply(Operation::Stop).await?;
+            let saved = journal::read(&path, false)?;
+            assert!(!saved.pending_stop);
+            assert!(saved.preferences.keepalive);
+            assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persisted_pending_stop_requires_native_success_on_daemon_recovery() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixture");
+        let mut saved = Saved {
+            pending_stop: true,
+            ..Saved::default()
+        };
+        saved.preferences.keepalive = true;
+        journal::write(&path, saved)?;
+        let fake = Arc::new(Fake::default());
+        fake.fail_stop.store(true, Ordering::SeqCst);
+        let client = start(fake.clone(), path.clone(), false)?;
+        wait(&client, |s| s.actual == Actual::Stopped).await?;
+        time::sleep(Duration::from_secs(8)).await;
+        assert!(journal::read(&path, false)?.pending_stop);
+        fake.running.store(true, Ordering::SeqCst);
+        time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(fake.spawns.load(Ordering::SeqCst), 0);
+        fake.fail_stop.store(false, Ordering::SeqCst);
+        client.apply(Operation::Stop).await?;
+        assert!(!journal::read(&path, false)?.pending_stop);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_release_is_a_wire_error_not_an_accepted_stop() -> io::Result<()> {
+        use crate::pilot::protocol::{self, Body, Response};
+        use crate::pilot::server::Registry;
+        let dir = tempfile::tempdir()?;
+        let fake = Arc::new(Fake::default());
+        fake.running.store(true, Ordering::SeqCst);
+        fake.release_fault.store(1, Ordering::SeqCst);
+        let client = start(fake.clone(), dir.path().join("fixture"), false)?;
+        client.apply(Operation::Keepalive(true)).await?;
+        wait(&client, |s| s.keepalive == Keepalive::Running).await?;
+
+        let registry = Registry::default();
+        registry
+            .distributions
+            .write()
+            .await
+            .insert("fixture".into(), client);
+        let (mut pipe, server) = tokio::io::duplex(4096);
+        let serving = tokio::spawn(async move { registry.handle(server).await });
+        protocol::write(
+            &mut pipe,
+            &protocol::Request {
+                version: protocol::VERSION,
+                distro: "fixture".into(),
+                operation: Operation::Stop,
+            },
+        )
+        .await?;
+        let message: Response = protocol::read(&mut pipe).await?;
+        assert!(matches!(message.body, Body::Error { code, .. } if code == "cannot-apply"));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        serving.await.map_err(io::Error::other)??;
         Ok(())
     }
 

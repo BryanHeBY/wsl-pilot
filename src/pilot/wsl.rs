@@ -465,19 +465,28 @@ impl super::actor::Backend for Native {
                 mark_ready.send_replace(true);
                 tokio::select! {
                     _ = cancelled => {}
-                    status = child.wait() => return Err(io::Error::other(format!("keepalive exited ({})", status?))),
+                    status = child.wait() => {
+                        if let Ok(exit) = &status {
+                            // The worker exited unexpectedly, but the process
+                            // is reaped. The actor's existing recovery still runs.
+                            tracing::warn!(%exit, "WSL keepalive exited");
+                            return Ok(());
+                        }
+                        drop(stdin);
+                        return super::process_reap::finish_wait(Ok(status), child.kill()).await;
+                    }
                 }
             }
             // Closing only this client's stdin releases the guest sleep and
             // its per-distro lock. Reap the client before a successor can run.
             drop(stdin);
-            if timeout(Duration::from_secs(3), child.wait()).await.is_err() {
-                child.kill().await?;
-            }
+            let waited = timeout(Duration::from_secs(3), child.wait()).await;
+            super::process_reap::finish_wait(waited, child.kill()).await?;
             if handshake.is_some() && !*mark_ready.borrow() {
-                return Err(io::Error::other(
-                    "guest keepalive did not become ready (requires flock and sleep infinity)",
-                ));
+                // Readiness failure and a proven release are separate.
+                tracing::warn!(
+                    "guest keepalive did not become ready (requires flock and sleep infinity)"
+                );
             }
             Ok(())
         });

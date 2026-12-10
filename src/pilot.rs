@@ -12,6 +12,9 @@ pub mod server;
 mod compaction_gate;
 
 #[cfg(any(windows, test))]
+mod process_reap;
+
+#[cfg(any(windows, test))]
 mod startup_mounts;
 
 #[cfg(windows)]
