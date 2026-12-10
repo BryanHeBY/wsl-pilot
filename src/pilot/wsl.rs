@@ -192,8 +192,15 @@ impl Native {
     }
 
     async fn require_stopped(distro: &str) -> io::Result<()> {
-        // The name-only list is not localized. The separately validated
-        // registry entry proves this exact distribution is WSL 2.
+        // Absence from the running list alone does not prove that a
+        // missing, converting or ambiguously registered distro is stopped.
+        let ready = registered_names().await?;
+        if ready.iter().filter(|name| name.as_str() == distro).count() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Windows must confirm the exact distribution is registered and ready",
+            ));
+        }
         if Self::status(distro).await == Actual::Stopped {
             Ok(())
         } else {
@@ -536,15 +543,21 @@ impl super::actor::Backend for Native {
     ) -> super::actor::Work<io::Result<()>> {
         let distro = self.distro.clone();
         Box::pin(async move {
-            let path = super::disks::registered_wsl2_disk(&distro)?;
-            Self::require_stopped(&distro).await?;
-            tokio::task::spawn_blocking(move || {
-                super::disks::compact_with_progress(&path, |sample| {
-                    progress.send_replace(sample);
-                })
-            })
+            super::compaction_gate::guarded(
+                || registered_execution_generation(&distro),
+                || Self::require_stopped(&distro),
+                || super::disks::registered_disk(&distro),
+                |path| async move {
+                    tokio::task::spawn_blocking(move || {
+                        super::disks::compact_with_progress(&path, |sample| {
+                            progress.send_replace(sample);
+                        })
+                    })
+                    .await
+                    .map_err(io::Error::other)?
+                },
+            )
             .await
-            .map_err(io::Error::other)?
         })
     }
 }

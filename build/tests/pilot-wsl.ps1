@@ -176,6 +176,17 @@ try {
     # Prove the native fixture's runtime generation independently of Pilot.
     # An intentionally absent shared WSL 2 disk must not block managed WSL 1 Start.
     Assert-FixtureWsl1
+    # Exercise the native negative before the start changes the stopped state.
+    $compactOutput = Join-Path $root 'wsl1-compact.json'
+    $compactError = Join-Path $root 'wsl1-compact.stderr'
+    $compactProcess = Start-Process -FilePath $cliPath -ArgumentList "compact $distro --json" -Wait -PassThru -RedirectStandardOutput $compactOutput -RedirectStandardError $compactError
+    $compactReply = Get-Content -LiteralPath $compactOutput -Raw | ConvertFrom-Json
+    if ($compactProcess.ExitCode -eq 0 -or $compactReply.kind -ne 'error' -or
+        $compactReply.code -ne 'cannot-apply' -or $compactReply.message -ne 'disk compaction requires WSL 2' -or
+        (Read-PilotStatus).actual -ne 'stopped') {
+        throw "Expected native compact to reject the stopped WSL 1 fixture before looking for its VHDX: $compactReply"
+    }
+    Write-Host 'Stopped WSL 1 refused before VHDX compaction; distro remains stopped'
     $null = New-Item -Path $settingsRoot -ItemType Directory -Force
     @'
 [[disk]]

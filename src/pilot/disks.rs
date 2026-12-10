@@ -22,8 +22,8 @@ use windows::{
         System::{
             IO::{GetOverlappedResult, OVERLAPPED},
             Registry::{
-                HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey,
-                RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+                HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
+                RegGetValueW, RegOpenKeyExW,
             },
             Threading::{CreateEventW, INFINITE, WaitForSingleObject},
         },
@@ -78,50 +78,10 @@ fn value(key: HKEY, subkey: PCWSTR, name: PCWSTR) -> io::Result<String> {
     String::from_utf16(&buffer[..end]).map_err(io::Error::other)
 }
 
+/// Only resolve the registered backing path. Mutation callers must first
+/// confirm the distribution's actual WSL execution generation and state.
 pub fn registered_disk(distro: &str) -> io::Result<PathBuf> {
-    registered_disk_impl(distro, false)
-}
-
-pub fn registered_wsl2_disk(distro: &str) -> io::Result<PathBuf> {
-    registered_disk_impl(distro, true)
-}
-
-// This registry field describes root filesystem format, not WSL 1 vs WSL 2.
-fn registration_version(key: HKEY, subkey: PCWSTR) -> io::Result<u32> {
-    let mut version: u32 = 0;
-    let mut size = std::mem::size_of_val(&version) as u32;
-    // SAFETY: the registered key and subkey are valid for this call,
-    // and a DWORD fits in the writable u32 buffer.
-    unsafe {
-        RegGetValueW(
-            key,
-            subkey,
-            w!("Version"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&mut version as *mut u32).cast()),
-            Some(&mut size),
-        )
-    }
-    .ok()
-    .map_err(io::Error::other)?;
-    if size != std::mem::size_of_val(&version) as u32 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid WSL version size",
-        ));
-    }
-    Ok(version)
-}
-
-fn registered_disk_impl(distro: &str, require_wsl2: bool) -> io::Result<PathBuf> {
     with_registration(distro, |key, subkey| {
-        if require_wsl2 && registration_version(key, subkey)? != 2 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "disk compaction requires WSL 2",
-            ));
-        }
         let base = PathBuf::from(value(key, subkey, w!("BasePath"))?);
         let disk_name =
             value(key, subkey, w!("VhdFileName")).unwrap_or_else(|_| "ext4.vhdx".to_owned());
