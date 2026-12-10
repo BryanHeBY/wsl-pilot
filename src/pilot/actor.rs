@@ -20,6 +20,7 @@ pub type Work<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 pub trait Backend: Send + Sync + 'static {
     fn spawn_keepalive(&self) -> io::Result<Session>;
+    fn startup_mounts(&self) -> Work<io::Result<()>>;
     fn observe(&self) -> Work<Actual>;
     fn start(&self, login: bool) -> Work<io::Result<()>>;
     fn terminate(&self) -> Work<io::Result<()>>;
@@ -171,7 +172,7 @@ impl<B: Backend> Actor<B> {
                         {
                             self.retry = None;
                             if recover || self.backend.observe().await == Actual::Running {
-                                self.spawn(recover);
+                                self.spawn(recover).await;
                             }
                         }
                     }
@@ -261,14 +262,19 @@ impl<B: Backend> Actor<B> {
             && self.retry.is_none()
             && self.saved.preferences.attach(self.status.actual)
         {
-            self.spawn(false);
+            self.spawn(false).await;
         }
     }
 
-    fn spawn(&mut self, recover: bool) {
+    async fn spawn(&mut self, recover: bool) {
         debug_assert!(
             self.child.is_none() && self.compaction.is_none() && !self.saved.pending_stop
         );
+        if let Err(error) = self.backend.startup_mounts().await {
+            tracing::warn!(%error, "WSL keepalive blocked by startup mounts");
+            self.backoff(recover);
+            return;
+        }
         match self.backend.spawn_keepalive() {
             Ok(child) => self.child = Some((child, Instant::now(), recover)),
             Err(error) => {
@@ -328,6 +334,10 @@ impl<B: Backend> Actor<B> {
 
         self.status.operation = Activity::Starting;
         self.publish();
+        if let Err(error) = self.backend.startup_mounts().await {
+            self.status.operation = Activity::Idle;
+            return Err(error);
+        }
         let result = self.backend.start(login).await;
         self.probe().await;
         self.status.operation = Activity::Idle;
@@ -414,9 +424,21 @@ mod tests {
         finish_disk: Arc<tokio::sync::Notify>,
         finish_stop: Arc<tokio::sync::Notify>,
         pause_stop: AtomicBool,
+        block_startup_mounts: AtomicBool,
     }
 
     impl Backend for Fake {
+        fn startup_mounts(&self) -> Work<io::Result<()>> {
+            let blocked = self.block_startup_mounts.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if blocked {
+                    Err(io::ErrorKind::TimedOut.into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
         fn spawn_keepalive(&self) -> io::Result<Session> {
             self.spawns.fetch_add(1, Ordering::SeqCst);
             assert_eq!(
@@ -709,5 +731,53 @@ mod tests {
             .await?;
         assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn required_mounts_also_gate_keepalive_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let client = start(fake.clone(), dir.path().join("state"), false).unwrap();
+        client.apply(Operation::Keepalive(true)).await.unwrap();
+        client.apply(Operation::Start).await.unwrap();
+        assert_eq!(fake.spawns.load(Ordering::SeqCst), 1);
+        fake.block_startup_mounts.store(true, Ordering::SeqCst);
+        fake.running.store(false, Ordering::SeqCst);
+        fake.crash.notify_one();
+        for _ in 0..5 {
+            time::advance(Duration::from_secs(2)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fake.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn required_mounts_gate_manual_and_login_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let fake = Arc::new(Fake::default());
+        fake.block_startup_mounts.store(true, Ordering::SeqCst);
+        let client = start(fake.clone(), path, true).unwrap();
+        assert_eq!(
+            client.apply(Operation::Start).await.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            client
+                .apply(Operation::Logon {
+                    session: 1,
+                    legacy: true
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.spawns.load(Ordering::SeqCst), 0);
+        fake.block_startup_mounts.store(false, Ordering::SeqCst);
+        client.apply(Operation::Start).await.unwrap();
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
     }
 }

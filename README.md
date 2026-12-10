@@ -27,6 +27,37 @@ README I18N :  English | [简体中文](./manual/README_zh_CN.md) | [繁體中�
 
 ---
 
+### Required disks before a Pilot-managed start
+
+Create `startup-mounts.toml` in the same Windows profile directory as
+`instances.toml` (normally `%USERPROFILE%\.wsl-pilot`, or the existing
+`%USERPROFILE%\.wsldashboard` profile). Mark only disks that are required.
+For example, a data VHD that WSL Pilot should try to mount if missing:
+
+```toml
+[[mount]]
+distro = "Arch"
+name = "data"                   # exact mount point: /mnt/wsl/data
+uuid = "12345678-1234-1234-1234-123456789abc"  # replace with the actual filesystem UUID
+vhd = 'D:\Data\arch-data.vhdx'   # an absolute data-disk path, not a distro root VHD
+partition = 1                   # omit for a whole-disk filesystem
+filesystem = "ext4"             # omit to use WSL's default
+```
+
+Omit `vhd`, `partition` and `filesystem` to require an existing physical or
+externally mounted disk. Set its name when mounting it; Pilot verifies it at
+`/mnt/wsl/<name>`. It does not auto-attach physical disk numbers, request
+elevation, or use a directory-exists check. If Windows needs elevated access,
+mount it separately from an authorized administrator session.
+
+Pilot uses the WSL system distribution and `findmnt` to check the actual mount and
+its filesystem UUID, without booting Arch. A new VHD mount is checked again after
+the mount command. Missing data, a different filesystem, a failed probe or
+timeout prevents startup; an already mounted matching filesystem is left alone.
+The checks apply to GUI/CLI starts, login startup and keepalive recovery. Existing
+running distros are not forcibly stopped. Windows shortcuts and direct
+`wsl.exe -d Arch` do not go through Pilot. Unconfigured distros behave as before.
+
 ## 🌍 Language Support
 
 English, Simplified Chinese, Traditional Chinese, Hindi, Spanish, French, Arabic, Bengali, Portuguese, Russian, Urdu, Indonesian, German, Japanese, Turkish, Korean, Italian, Dutch, Swedish, Czech, Greek, Hungarian, Hebrew, Norwegian, Danish, Finnish, Slovak, Slovenian, Icelandic, Vietnamese, Telugu, Javanese, Thai, Tamil, Filipino, Punjabi, Malay, Polish, Ukrainian, Persian, Kannada, Marathi, Hausa, Burmese, Uzbek, Azerbaijani, Cebuano, Malayalam, Sindhi, Amharic

@@ -8,6 +8,9 @@ pub mod journal;
 pub mod protocol;
 pub mod server;
 
+#[cfg(any(windows, test))]
+mod startup_mounts;
+
 #[cfg(windows)]
 pub mod client;
 #[cfg(windows)]

@@ -227,7 +227,127 @@ fn checked(output: std::process::Output, operation: &str) -> io::Result<std::pro
     )))
 }
 
+struct StartupMounts;
+
+impl super::startup_mounts::Ops for StartupMounts {
+    async fn probe(
+        &self,
+        mount: &super::startup_mounts::Mount,
+    ) -> io::Result<super::startup_mounts::Probe> {
+        // The WSL system distribution can inspect shared mounts without
+        // booting the target distribution or invoking its login hook.
+        let mut cmd = command()?;
+        cmd.args([
+            "--system",
+            "--exec",
+            "findmnt",
+            "--noheadings",
+            "--raw",
+            "--output",
+            "UUID",
+            "--mountpoint",
+            &mount.target(),
+        ]);
+        let output = timed_output(cmd, 7).await?;
+        super::startup_mounts::probe_result(
+            &decode_output(&output.stdout)?,
+            output.status.success(),
+            output.status.code() == Some(1) && decode_output(&output.stderr)?.trim().is_empty(),
+            &mount.uuid,
+        )
+    }
+
+    async fn mount_vhd(&self, mount: &super::startup_mounts::Mount) -> io::Result<()> {
+        let source = mount.vhd.as_deref().expect("verified configured source");
+        let source = std::path::Path::new(source);
+        if !source.is_absolute()
+            || !source
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("vhd") || x.eq_ignore_ascii_case("vhdx"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VHD must be an absolute .vhd/.vhdx file",
+            ));
+        }
+        let canonical = tokio::fs::canonicalize(source).await?;
+        if !tokio::fs::metadata(&canonical).await?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VHD is not a file",
+            ));
+        }
+        // Never repurpose any registered distribution's root disk as data.
+        for distro in registered_names().await? {
+            match super::disks::registered_disk(&distro) {
+                Ok(root) => {
+                    let root = tokio::fs::canonicalize(root).await?;
+                    if canonical
+                        .as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&root.as_os_str().to_string_lossy())
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "VHD belongs to a registered distribution",
+                        ));
+                    }
+                }
+                // WSL1 has no registered virtual hard disk.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut cmd = command()?;
+        cmd.args(["--mount", "--vhd"]).arg(source);
+        cmd.args(["--name", &mount.name]);
+        if let Some(partition) = mount.partition {
+            cmd.arg("--partition").arg(partition.to_string());
+        }
+        if let Some(fs) = &mount.filesystem {
+            cmd.args(["--type", fs]);
+        }
+        checked(
+            timed_output(cmd, 12).await?,
+            "mount required VHD (Windows may require Administrator privileges)",
+        )?;
+        Ok(())
+    }
+}
+
+async fn ensure_startup_mounts(distro: &str) -> io::Result<()> {
+    static MOUNT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let home = dirs::home_dir().ok_or_else(|| io::Error::other("missing Windows home folder"))?;
+    let config = crate::profile::config_dir(&home).join("startup-mounts.toml");
+    let bytes = match tokio::fs::read(config).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mounts = super::startup_mounts::required(&decode_output(&bytes)?, distro)?;
+    if mounts.is_empty() {
+        return Ok(());
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(16), async {
+        let _lock = MOUNT_LOCK.lock().await;
+        super::startup_mounts::ensure(&mounts, &StartupMounts).await
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "startup mount verification timed out",
+        )
+    })?
+}
+
 impl super::actor::Backend for Native {
+    fn startup_mounts(&self) -> super::actor::Work<io::Result<()>> {
+        let distro = self.distro.clone();
+        Box::pin(async move { ensure_startup_mounts(&distro).await })
+    }
+
     fn spawn_keepalive(&self) -> io::Result<super::actor::Session> {
         use std::time::Duration;
         use tokio::{
