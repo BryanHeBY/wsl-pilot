@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 owu <wqh@live.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 use tracing::{info, warn, trace};
-use crate::wsl::models::{WslCommandResult, WslStatus};
+use crate::wsl::models::WslCommandResult;
+use crate::wsl::ops::lifecycle::lifecycle_request;
+use wsl_pilot::pilot::protocol::Operation;
 use super::DistroManager;
 use super::operation_guard::DistroOpGuard;
 
@@ -58,44 +60,14 @@ impl DistroManager {
 
     pub async fn restart_distro(&self, name: &str) -> WslCommandResult<String> {
         let _guard = DistroOpGuard::create(self.clone(), name.to_string(), "Restarting".to_string()).await;
+        self.increment_manual_operation();
+        let _manual_operation = scopeguard::guard((), |_| self.decrement_manual_operation());
         info!("WSL distro '{}' restart initiated", name);
-        
-        // 1. Terminate
-        let stop_result = self.stop_distro(name).await;
-        if !stop_result.success {
-            warn!("Stop failed during restart for '{}', aborting restart", name);
-            return stop_result;
-        }
 
-        // 2. Poll for Stopped status (Smart Wait)
-        info!("Stop successful for '{}', polling for Stopped status...", name);
-        let start_wait = Instant::now();
-        let timeout = Duration::from_secs(10);
-        let mut is_stopped = false;
-
-        while start_wait.elapsed() < timeout {
-            // Use refresh_distros to get latest state from system
-            let _ = self.refresh_distros().await;
-            if let Some(distro) = self.get_distro(name).await {
-                if matches!(distro.status, WslStatus::Stopped) {
-                    trace!("Distro '{}' confirmed Stopped after {}ms", name, start_wait.elapsed().as_millis());
-                    is_stopped = true;
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-
-        if !is_stopped {
-            warn!("Distro '{}' did not reach Stopped status within timeout, forcing start attempt anyway", name);
-        } else {
-            // Give WSL a tiny moment to breathe before starting again
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-
-        // 3. Start
-        info!("Initiating start for '{}'...", name);
-        self.start_distro(name).await
+        // Both the dashboard and CLI go through the same actor reservation.
+        let result = lifecycle_request(name, Operation::Restart).await;
+        let _ = self.refresh_distros().await;
+        result
     }
 
     pub async fn shutdown_wsl(&self) -> WslCommandResult<String> {

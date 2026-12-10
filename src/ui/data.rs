@@ -288,7 +288,120 @@ static IS_REFRESHING: AtomicBool = AtomicBool::new(false);
 // Global static snapshot to prevent redundant refreshes across all threads
 use wsl_pilot::pilot::{client as pilot_client, protocol::{Activity, Keepalive, Operation, Status}};
 
-type DistroSnapshot = (String, String, String, bool, Option<&'static str>, Option<Status>, String);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CompactNotice {
+    Pending { percent: i32 },
+    Completed(Option<u64>),
+    Failed(String),
+}
+
+static COMPACT_NOTICES: Lazy<std::sync::Mutex<std::collections::HashMap<String, CompactNotice>>> =
+    Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub(super) fn begin_compaction(distro: &str) -> bool {
+    let mut notices = COMPACT_NOTICES.lock().unwrap();
+    if matches!(notices.get(distro), Some(CompactNotice::Pending { .. })) {
+        return false;
+    }
+    notices.insert(distro.to_owned(), CompactNotice::Pending { percent: -1 });
+    true
+}
+
+pub(super) fn update_compaction_progress(window: &slint::Weak<AppWindow>, distro: &str, status: Status) {
+    if status.operation != Activity::Compacting {
+        return;
+    }
+    let Some(percent) = status.compact_percent else { return; };
+    let percent = i32::from(percent.min(99));
+    {
+        let mut notices = COMPACT_NOTICES.lock().unwrap();
+        let Some(CompactNotice::Pending { percent: pending }) = notices.get_mut(distro) else { return; };
+        if percent <= *pending {
+            return;
+        }
+        *pending = percent;
+    }
+
+    let window = window.clone();
+    let distro = distro.to_owned();
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(app) = window.upgrade() else { return; };
+        let percent = {
+            let notices = COMPACT_NOTICES.lock().unwrap();
+            let Some(CompactNotice::Pending { percent }) = notices.get(&distro) else { return; };
+            *percent
+        };
+        let model = app.get_distros();
+        for index in 0..model.row_count() {
+            let Some(mut row) = model.row_data(index) else { continue; };
+            if row.name.as_str() != distro.as_str() {
+                continue;
+            }
+            if !row.compacting || row.compact_percent < percent {
+                row.compacting = true;
+                row.pilot_busy = true;
+                row.compact_percent = percent;
+                row.compact_failed = false;
+                row.compact_detail = "".into();
+                model.set_row_data(index, row);
+            }
+            break;
+        }
+    });
+}
+
+pub(super) fn finish_compaction(distro: String, notice: CompactNotice) {
+    COMPACT_NOTICES.lock().unwrap().insert(distro, notice);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompactionCard {
+    active: bool,
+    percent: i32,
+    failed: bool,
+    detail: String,
+}
+
+fn compaction_card(status: Option<Status>, notice: Option<&CompactNotice>) -> CompactionCard {
+    let neutral = CompactionCard { active: false, percent: -1, failed: false, detail: String::new() };
+    let pending = match notice {
+        Some(CompactNotice::Pending { percent }) => *percent,
+        _ => -1,
+    };
+    if let Some(status) = status {
+        if status.operation == Activity::Compacting {
+            return CompactionCard {
+                active: true,
+                percent: pending.max(status.compact_percent.map_or(-1, |percent| i32::from(percent.min(99)))),
+                ..neutral
+            };
+        }
+        if status.operation != Activity::Idle {
+            return neutral;
+        }
+    }
+    match notice {
+        Some(CompactNotice::Pending { .. }) => CompactionCard { active: true, percent: pending, ..neutral },
+        // A fresh successful daemon snapshot may be from a fast CLI request
+        // that began and ended between general GUI refreshes.
+        _ if status.is_some_and(|status| status.compact_percent == Some(100) && !status.compact_failed) => {
+            let detail = match notice {
+                Some(CompactNotice::Completed(Some(bytes))) => {
+                    i18n::tr("distro.compact_size", &[format!("{:.2}", *bytes as f64 / 1_073_741_824.0)])
+                }
+                _ => String::new(),
+            };
+            CompactionCard { percent: 100, detail, ..neutral }
+        }
+        Some(CompactNotice::Failed(detail)) => CompactionCard { failed: true, detail: detail.clone(), ..neutral },
+        _ if status.is_some_and(|status| status.compact_failed) => CompactionCard { failed: true, ..neutral },
+        _ => neutral,
+    }
+}
+
+type DistroSnapshot = (
+    String, String, String, bool, Option<&'static str>, Option<Status>, String, CompactionCard,
+);
 
 static LAST_REFRESH_SNAPSHOT: Lazy<std::sync::Mutex<Option<Vec<DistroSnapshot>>>> = Lazy::new(|| std::sync::Mutex::new(None));
 static LAST_INSTALLABLE_SNAPSHOT: Lazy<std::sync::Mutex<Option<Vec<String>>>> = Lazy::new(|| std::sync::Mutex::new(None));
@@ -363,6 +476,20 @@ pub async fn refresh_distros_ui(app_handle: slint::Weak<AppWindow>, app_state: A
             (d.name.clone(), status)
         })
     ).await.into_iter().collect();
+    let compaction_cards: std::collections::HashMap<_, _> = {
+        let mut notices = COMPACT_NOTICES.lock().unwrap();
+        // A newer daemon operation supersedes previous UI-only error detail/size.
+        for (distro, status) in &statuses {
+            if status.is_some_and(|status| status.operation != Activity::Idle)
+                && !matches!(notices.get(distro), Some(CompactNotice::Pending { .. }))
+            {
+                notices.remove(distro);
+            }
+        }
+        statuses.iter()
+            .map(|(distro, status)| (distro.clone(), compaction_card(*status, notices.get(distro))))
+            .collect()
+    };
     let current_snapshot: Vec<DistroSnapshot> = distros.iter().map(|d| {
         let distro_notes = container.instances.get(&d.name).map(|c| c.distro_notes.clone()).unwrap_or_default();
         (
@@ -373,6 +500,7 @@ pub async fn refresh_distros_ui(app_handle: slint::Weak<AppWindow>, app_state: A
             crate::utils::icon_mapper::map_name_to_icon_key(&d.name),
             statuses.get(&d.name).copied().flatten(),
             distro_notes,
+            compaction_cards[&d.name].clone(),
         )
     }).collect();
 
@@ -428,6 +556,7 @@ pub async fn refresh_distros_ui(app_handle: slint::Weak<AppWindow>, app_state: A
                 icon_key.and_then(crate::utils::icon_mapper::load_icon_data),
                 statuses.get(&d.name).copied().flatten(),
                 container.instances.get(&d.name).map(|c| c.distro_notes.clone()).unwrap_or_default(),
+                compaction_cards[&d.name].clone(),
             ));
         }
 
@@ -493,7 +622,7 @@ pub async fn refresh_distros_ui(app_handle: slint::Weak<AppWindow>, app_state: A
 
         if let Some(app) = app_handle.upgrade() {
             if data_changed {
-                let slint_distros: Vec<Distro> = intermediate_distros.into_iter().map(|(name, status, version, is_default, icon_key, initial, preloaded_icon, pilot, distro_notes)| {
+                let slint_distros: Vec<Distro> = intermediate_distros.into_iter().map(|(name, status, version, is_default, icon_key, initial, preloaded_icon, pilot, distro_notes, compact)| {
                     let mut image = slint::Image::default();
                     let mut has_icon = false;
                     
@@ -517,45 +646,48 @@ pub async fn refresh_distros_ui(app_handle: slint::Weak<AppWindow>, app_state: A
                         keepalive_enabled: pilot.is_some_and(|state| state.keepalive_enabled),
                         keepalive_label: keepalive_label(pilot).into(),
                         login_startup: pilot.is_some_and(|state| state.login_startup),
-                        pilot_busy: pilot.is_some_and(|state| state.operation != Activity::Idle),
-                        compacting: pilot.is_some_and(|state| state.operation == Activity::Compacting),
+                        pilot_busy: compact.active || pilot.is_some_and(|state| state.operation != Activity::Idle),
+                        compacting: compact.active,
+                        compact_percent: compact.percent,
+                        compact_failed: compact.failed,
+                        compact_detail: compact.detail.into(),
                         notes: distro_notes.into(),
                     }
                 }).collect();
 
-                // Try to update existing model in-place if possible to minimize Repeater churn
+                // Progress updates must not recreate unrelated cards or reset list focus/scroll.
                 let existing_model = app.get_distros();
-                let needs_full_rebuild = existing_model.row_count() != slint_distros.len();
-                
-                let mut data_actually_changed = true;
-                if !needs_full_rebuild {
-                    data_actually_changed = false;
-                    for (i, new_distro) in slint_distros.iter().enumerate() {
-                        if let Some(old_distro) = existing_model.row_data(i) {
-                            if old_distro.name != new_distro.name 
-                                || old_distro.status != new_distro.status
-                                || old_distro.is_default != new_distro.is_default 
-                                || old_distro.has_icon != new_distro.has_icon
-                                || old_distro.keepalive_enabled != new_distro.keepalive_enabled
-                                || old_distro.keepalive_label != new_distro.keepalive_label
-                                || old_distro.login_startup != new_distro.login_startup
-                                || old_distro.pilot_busy != new_distro.pilot_busy
-                                || old_distro.compacting != new_distro.compacting
-                                || old_distro.notes != new_distro.notes {
-                                data_actually_changed = true;
-                                break;
+                let same_order = existing_model.row_count() == slint_distros.len()
+                    && slint_distros.iter().enumerate().all(|(index, distro)| {
+                        existing_model.row_data(index).is_some_and(|old| old.name == distro.name)
+                    });
+                if same_order {
+                    for (index, mut new_distro) in slint_distros.into_iter().enumerate() {
+                        if existing_model.row_data(index).is_none_or(|old| {
+                            if old.compacting && new_distro.compacting {
+                                // A delayed snapshot may precede a newer watch event.
+                                new_distro.compact_percent = new_distro.compact_percent.max(old.compact_percent);
                             }
-                        } else {
-                            data_actually_changed = true;
-                            break;
+                            old.status != new_distro.status
+                                || old.version != new_distro.version
+                                || old.is_default != new_distro.is_default
+                                || old.has_icon != new_distro.has_icon
+                                || old.distro_display_name != new_distro.distro_display_name
+                                || old.keepalive_enabled != new_distro.keepalive_enabled
+                                || old.keepalive_label != new_distro.keepalive_label
+                                || old.login_startup != new_distro.login_startup
+                                || old.pilot_busy != new_distro.pilot_busy
+                                || old.compacting != new_distro.compacting
+                                || old.compact_percent != new_distro.compact_percent
+                                || old.compact_failed != new_distro.compact_failed
+                                || old.compact_detail != new_distro.compact_detail
+                                || old.notes != new_distro.notes
+                        }) {
+                            existing_model.set_row_data(index, new_distro);
                         }
                     }
-                }
-                
-                if data_actually_changed {
-                    let model = VecModel::from(slint_distros);
-                    let model_rc = ModelRc::from(Rc::new(model));
-                    app.set_distros(model_rc);
+                } else {
+                    app.set_distros(ModelRc::from(Rc::new(VecModel::from(slint_distros))));
                 }
 
                 // Update WSL error state based on distro count

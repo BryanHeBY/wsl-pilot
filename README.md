@@ -173,6 +173,12 @@ wsl-pilot keepalive Arch enable
 wsl-pilot login-startup Arch status
 wsl-pilot start Arch
 wsl-pilot stop Arch
+wsl-pilot list --json
+wsl-pilot restart Arch
+wsl-pilot compact Arch
+wsl-pilot disk list --json
+wsl-pilot disk mount vhd 'D:\WSL Data\scratch.vhdx' --bare
+wsl-pilot disk unmount vhd 'D:\WSL Data\scratch.vhdx'
 ```
 
 With the background process unavailable, `status` reads Windows and saved
@@ -180,9 +186,38 @@ preferences without launching the daemon. `daemon login-task` manages the
 Windows task for the background process. Use `login-startup DISTRO enable`
 or `disable` to control an individual distro's login behavior.
 
-Disk compaction is available for stopped WSL 2 distributions. It compacts the
-registered VHDX offline and reclaims space already zeroed or discarded inside
-the guest.
+`restart DISTRO` runs one daemon-managed stop/start of the named distro. It
+checks required startup mounts before stopping a running distro and again before
+starting. It does not shut down other distributions or change keepalive or login
+preferences. If Windows confirms the distro is stopped, it performs a guarded
+start. An unknown state is not restarted.
+
+`compact DISTRO` requires a stopped WSL 2 distribution. It compacts the
+registered VHDX offline; it does not stop the distro, compact physical partitions,
+or move data from the guest. In text mode this command reports Windows's measured
+percentage to stderr when available. Otherwise it reports indeterminate
+progress. Only native success means complete. `--json` keeps a single final
+response; `watch DISTRO --json` streams status including available
+`compact_percent` and `compact_failed`.
+
+`disk list` gives Windows physical-disk inventory, not live WSL mount status.
+Mount and unmount operate on explicit `physical INDEX` or `vhd PATH` targets
+and use the Windows account's current privileges. Run from an elevated terminal
+when WSL requires it. Physical indices can change: check the listed disk
+identity first. A physical disk attachment is shared across WSL 2, not scoped
+to one distro. `--bare` attaches without mounting and cannot be combined
+with `--name`, `--partition`, `--type` or `--options`. WSL accepts only
+filesystem-specific mount options (not generic `ro`/`rw`). The CLI never
+falls back to a global unmount or WSL shutdown, and manual disk operations
+do not write `startup-mounts.toml`.
+
+The CLI also supports `distro list`, `distro show DISTRO`, and
+`distro set-default DISTRO`. `distro export DISTRO FILE --vhd` takes a
+read-only copy of a stopped WSL 2 distro's VHDX and refuses to replace an
+existing file. The CLI does not use WSL's export service (which can terminate
+an instance), so tar export is not exposed. `distro import` supports tar
+archives and VHDX into a new distribution name and installation directory.
+Run `wsl-pilot --help` for argument order and options.
 
 ## Community and upstream
 

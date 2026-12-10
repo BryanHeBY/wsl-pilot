@@ -35,6 +35,10 @@ export struct Distro {
     login_startup: bool,
     pilot_busy: bool,
     compacting: bool,
+    // -1 means Windows has not supplied a usable denominator.
+    compact_percent: int,
+    compact_failed: bool,
+    compact_detail: string,
     notes: string,
 }
 

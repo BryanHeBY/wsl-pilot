@@ -24,3 +24,9 @@ pub mod wsl;
 
 #[cfg(windows)]
 mod disks;
+
+#[cfg(any(windows, test))]
+pub mod disk_cli;
+
+#[cfg(any(windows, test))]
+pub mod distro_cli;

@@ -166,11 +166,15 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
                     }
                 });
 
-                manager.restart_distro(&name).await;
+                let detail = manager.restart_distro(&name).await.error;
                 let ah_res = ah.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = ah_res.upgrade() {
                         app.set_task_status_visible(false);
+                        if let Some(detail) = detail {
+                            app.set_current_message(detail.into());
+                            app.set_show_message_dialog(true);
+                        }
                     }
                 });
             });

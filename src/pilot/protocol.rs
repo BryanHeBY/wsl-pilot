@@ -26,6 +26,7 @@ pub enum Operation {
     Watch,
     Start,
     Stop,
+    Restart,
     Keepalive(bool),
     LoginStartup(bool),
     Compact,
@@ -85,6 +86,10 @@ pub struct Status {
     pub login_startup: bool,
     pub background_running: bool,
     pub operation: Activity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_failed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -124,6 +129,8 @@ impl Status {
             login_startup: preferences.login != super::controller::Login::Off,
             background_running: false,
             operation: Activity::Idle,
+            compact_percent: None,
+            compact_failed: false,
         }
     }
 }
@@ -164,6 +171,25 @@ pub async fn write<T: Serialize>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn older_status_without_compaction_fields_remains_readable() -> io::Result<()> {
+        let default = Status::offline(Actual::Stopped, Default::default());
+        let encoded = serde_json::to_value(default)?;
+        assert!(encoded.get("compact_percent").is_none());
+        assert!(encoded.get("compact_failed").is_none());
+        let decoded: Status = serde_json::from_value(encoded)?;
+        assert_eq!(decoded, default);
+        let encoded = serde_json::to_value(Status {
+            compact_percent: Some(54),
+            ..default
+        })?;
+        assert_eq!(
+            encoded.get("compact_percent").and_then(|v| v.as_u64()),
+            Some(54)
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn framed_request_and_state_round_trip() -> io::Result<()> {
         let (mut client, mut daemon) = tokio::io::duplex(4096);
@@ -183,6 +209,23 @@ mod tests {
         };
         write(&mut daemon, &reply).await?;
         assert_eq!(read::<Response>(&mut client).await?, reply);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_preserves_version_and_uses_an_explicit_wire_operation() -> io::Result<()> {
+        let request = Request {
+            version: VERSION,
+            distro: "Arch Test".into(),
+            operation: Operation::Restart,
+        };
+        let encoded = serde_json::to_value(&request).map_err(io::Error::other)?;
+        assert_eq!(encoded["operation"], "restart");
+        assert_eq!(encoded["version"], VERSION);
+        assert_eq!(
+            serde_json::from_value::<Request>(encoded).map_err(io::Error::other)?,
+            request
+        );
         Ok(())
     }
 

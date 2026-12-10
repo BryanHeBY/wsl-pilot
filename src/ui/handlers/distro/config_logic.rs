@@ -261,13 +261,16 @@ pub async fn handle_save_wsl_config(
                     }
                 });
 
-                let _ = distro_manager.restart_distro(&name_inner).await;
+                let detail = distro_manager.restart_distro(&name_inner).await.error;
 
-                // Hide status
                 let ah_final = ah.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = ah_final.upgrade() {
                         app.set_task_status_visible(false);
+                        if let Some(detail) = detail {
+                            app.set_current_message(detail.into());
+                            app.set_show_message_dialog(true);
+                        }
                     }
                 });
             }

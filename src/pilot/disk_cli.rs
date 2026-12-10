@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Explicit WSL disk operations for the foreground CLI. These commands never
+//! delegate to the lifecycle daemon, request elevation, or bring a disk offline.
+
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiskTarget {
+    Physical(u32),
+    Vhd(PathBuf),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MountSpec {
+    pub target: DiskTarget,
+    pub bare: bool,
+    pub name: Option<String>,
+    pub partition: Option<u32>,
+    pub filesystem: Option<String>,
+    pub options: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiskCommand {
+    List,
+    Mount(MountSpec),
+    Unmount(DiskTarget),
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn image_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vhd") || ext.eq_ignore_ascii_case("vhdx"))
+}
+
+fn path_arg(target: &DiskTarget) -> io::Result<OsString> {
+    match target {
+        DiskTarget::Physical(number) => Ok(format!(r"\\.\PHYSICALDRIVE{number}").into()),
+        DiskTarget::Vhd(path) if image_extension(path) => Ok(path.as_os_str().to_owned()),
+        DiskTarget::Vhd(_) => Err(invalid("expected a .vhd or .vhdx file")),
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() <= 64
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(b))
+}
+
+fn valid_options(options: &str) -> bool {
+    // WSL documents filesystem-specific options only. Never allow a second
+    // device selection, bind/move/remount, or runtime/options-file indirection.
+    const SWITCHES: &[&str] = &[
+        "acl",
+        "autodefrag",
+        "barrier",
+        "compress",
+        "discard",
+        "inode_cache",
+        "nobarrier",
+        "nodiscard",
+        "norecovery",
+        "recovery",
+        "skip_balance",
+        "space_cache",
+        "ssd",
+        "ssd_spread",
+        "user_xattr",
+    ];
+    const KEYS: &[&str] = &[
+        "charset",
+        "check",
+        "codepage",
+        "commit",
+        "compress",
+        "compress-force",
+        "data",
+        "dmask",
+        "errors",
+        "fmask",
+        "gid",
+        "iocharset",
+        "logbufs",
+        "logbsize",
+        "max_batch_time",
+        "min_batch_time",
+        "resuid",
+        "resgid",
+        "sunit",
+        "swidth",
+        "space_cache",
+        "subvol",
+        "subvolid",
+        "uid",
+        "umask",
+    ];
+    !options.is_empty()
+        && options.len() <= 1024
+        && options.split(',').all(|option| {
+            SWITCHES.contains(&option)
+                || option.split_once('=').is_some_and(|(key, value)| {
+                    KEYS.contains(&key)
+                        && !value.is_empty()
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.-/:@+".contains(&b))
+                })
+        })
+}
+
+fn mount_args(spec: &MountSpec) -> io::Result<Vec<OsString>> {
+    if spec.bare
+        && (spec.name.is_some()
+            || spec.partition.is_some()
+            || spec.filesystem.is_some()
+            || spec.options.is_some())
+    {
+        return Err(invalid(
+            "--bare cannot be combined with filesystem mount flags",
+        ));
+    }
+
+    let mut args = vec![OsString::from("--mount"), path_arg(&spec.target)?];
+    if matches!(spec.target, DiskTarget::Vhd(_)) {
+        args.push("--vhd".into());
+    }
+    if spec.bare {
+        args.push("--bare".into());
+    }
+    if let Some(name) = &spec.name {
+        if !valid_name(name) {
+            return Err(invalid(
+                "invalid WSL mount name; use letters, digits, dot, underscore or hyphen",
+            ));
+        }
+        args.extend([OsString::from("--name"), name.into()]);
+    }
+    if let Some(partition) = spec.partition {
+        if partition == 0 {
+            return Err(invalid("partition numbering starts at 1"));
+        }
+        args.extend([OsString::from("--partition"), partition.to_string().into()]);
+    }
+    if let Some(fs) = &spec.filesystem {
+        if ![
+            "ext2", "ext3", "ext4", "btrfs", "xfs", "vfat", "exfat", "ntfs", "ntfs3",
+        ]
+        .contains(&fs.as_str())
+        {
+            return Err(invalid("unsupported filesystem for the disk command"));
+        }
+        args.extend([OsString::from("--type"), fs.into()]);
+    }
+    if let Some(options) = &spec.options {
+        if !valid_options(options) {
+            return Err(invalid(
+                "unsupported filesystem mount options; WSL does not accept generic flags such as ro here",
+            ));
+        }
+        args.extend([OsString::from("--options"), options.into()]);
+    }
+    Ok(args)
+}
+
+fn unmount_args(target: &DiskTarget) -> io::Result<Vec<OsString>> {
+    // NEVER let the target be optional: WSL interprets that as "all disks".
+    Ok(vec![OsString::from("--unmount"), path_arg(target)?])
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct PhysicalDisk {
+    number: u32,
+    model: Option<String>,
+    size_bytes: Option<u64>,
+    is_boot: bool,
+    is_system: bool,
+    is_clustered: bool,
+    is_offline: Option<bool>,
+}
+
+fn authorize_physical_target(disks: &[PhysicalDisk], number: u32) -> io::Result<()> {
+    if !disks.iter().any(|disk| disk.is_boot) || !disks.iter().any(|disk| disk.is_system) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Windows boot/system disks could not be verified in the inventory",
+        ));
+    }
+    let mut matches = disks.iter().filter(|disk| disk.number == number);
+    let disk = matches.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "physical disk was not found in Windows inventory",
+        )
+    })?;
+    if matches.next().is_some() || disk.is_boot || disk.is_system || disk.is_clustered {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing a Windows boot, system, clustered, or ambiguous physical disk",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub use windows_backend::execute;
+
+#[cfg(windows)]
+mod windows_backend {
+    use super::*;
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+    use std::{
+        fs::{self, OpenOptions},
+        os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt},
+        path::{Component, Prefix},
+        process::{Command, Output, Stdio},
+        time::Duration,
+    };
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+        System::SystemInformation::GetSystemDirectoryW,
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DISK_INVENTORY: &str = r#"
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$rows=@(CimCmdlets\Get-CimInstance -Namespace 'root/Microsoft/Windows/Storage' -ClassName 'MSFT_Disk' |
+ForEach-Object {
+    [pscustomobject]@{number=$_.Number; model=$_.FriendlyName; size_bytes=$_.Size;
+    is_boot=$_.IsBoot; is_system=$_.IsSystem; is_clustered=$_.IsClustered; is_offline=$_.IsOffline}
+})
+Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $rows -Compress
+"#;
+
+    const REGISTRATIONS: &str = r#"
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$root='Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss'
+$rows=@(
+    if (Microsoft.PowerShell.Management\Test-Path -LiteralPath $root) {
+        foreach ($key in Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $root) {
+            $row=Microsoft.PowerShell.Management\Get-ItemProperty -LiteralPath $key.PSPath
+            if ($row.PSObject.Properties['DistributionName']) {
+                [pscustomobject]@{version=$row.Version; base=$row.BasePath; vhd=$row.VhdFileName}
+            }
+        }
+    }
+)
+Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $rows -Compress
+"#;
+
+    #[derive(Deserialize)]
+    struct Registration {
+        version: u32,
+        base: Option<PathBuf>,
+        vhd: Option<PathBuf>,
+    }
+
+    fn system_dir() -> io::Result<PathBuf> {
+        let mut path = [0u16; 32768];
+        // SAFETY: the mutable buffer is valid and remains live for this call.
+        let len = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let Some(path) = path.get(..len).filter(|p| p.len() < 32768) else {
+            return Err(io::Error::other("Windows system path is too long"));
+        };
+        Ok(PathBuf::from(OsString::from_wide(path)))
+    }
+
+    fn system_command(system: &Path, path: &str) -> tokio::process::Command {
+        let mut cmd = Command::new(system.join(path));
+        cmd.current_dir(system)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        tokio::process::Command::from(cmd)
+    }
+
+    async fn inventory<T: serde::de::DeserializeOwned>(
+        system: &Path,
+        script: &str,
+    ) -> io::Result<T> {
+        let powershell = r"WindowsPowerShell\v1.0\powershell.exe";
+        let mut cmd = system_command(system, powershell);
+        let ps_modules = system.join(r"WindowsPowerShell\v1.0\Modules");
+        // This is a fixed read-only OS query. No CLI value becomes script text.
+        cmd.env("PSModulePath", ps_modules)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ])
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "Windows disk inventory timed out")
+            })??;
+        if !output.status.success() {
+            return Err(command_error("Windows disk inventory", &output));
+        }
+        serde_json::from_slice(&output.stdout).map_err(io::Error::other)
+    }
+
+    fn command_error(operation: &str, output: &Output) -> io::Error {
+        let output_text =
+            |bytes: &[u8]| super::super::wsl::decode_output(bytes).unwrap_or_default();
+        let error = output_text(&output.stderr);
+        let fallback = output_text(&output.stdout);
+        let detail = [error.trim(), fallback.trim()]
+            .into_iter()
+            .find(|line| !line.is_empty())
+            .unwrap_or("no further details");
+        io::Error::other(format!("{operation} failed ({}): {detail}", output.status))
+    }
+
+    async fn check_physical(system: &Path, number: u32) -> io::Result<()> {
+        let disks: Vec<PhysicalDisk> = inventory(system, DISK_INVENTORY).await?;
+        authorize_physical_target(&disks, number)
+    }
+
+    #[derive(Eq, PartialEq)]
+    struct FileIdentity(u32, u32, u32);
+
+    fn identity(path: &Path) -> io::Result<FileIdentity> {
+        let file = OpenOptions::new().access_mode(0).open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file owns an open Windows handle and info is writable.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .map_err(io::Error::other)?;
+        Ok(FileIdentity(
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+
+    fn disk_path(path: &Path) -> bool {
+        matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        ) && path.is_absolute()
+    }
+
+    async fn checked_target(system: &Path, target: DiskTarget) -> io::Result<DiskTarget> {
+        match target {
+            DiskTarget::Physical(number) => {
+                check_physical(system, number).await?;
+                Ok(DiskTarget::Physical(number))
+            }
+            DiskTarget::Vhd(path) => {
+                if !disk_path(&path) || !image_extension(&path) {
+                    return Err(invalid("use an absolute local-drive .vhd/.vhdx path"));
+                }
+                let path = fs::canonicalize(path)?;
+                if !disk_path(&path) || !image_extension(&path) || !fs::metadata(&path)?.is_file() {
+                    return Err(invalid(
+                        "the resolved VHD path is not a local-drive image file",
+                    ));
+                }
+                let target_identity = identity(&path)?;
+                let registrations: Vec<Registration> = inventory(system, REGISTRATIONS).await?;
+                for entry in registrations {
+                    if entry.version == 1 {
+                        continue;
+                    }
+                    let base = entry.base.filter(|base| disk_path(base)).ok_or_else(|| {
+                        io::Error::other("invalid WSL distribution registration disk directory")
+                    })?;
+                    let filename = entry.vhd.unwrap_or_else(|| "ext4.vhdx".into());
+                    let mut parts = filename.components();
+                    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some()
+                    {
+                        return Err(io::Error::other(
+                            "invalid WSL distribution registration disk name",
+                        ));
+                    }
+                    match identity(&base.join(filename)) {
+                        Ok(registered) if registered == target_identity => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "refusing to attach or detach a registered WSL distribution disk",
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                if identity(&path)? != target_identity {
+                    return Err(io::Error::other(
+                        "VHD changed during validation; no disk operation issued",
+                    ));
+                }
+                Ok(DiskTarget::Vhd(path))
+            }
+        }
+    }
+
+    async fn run_wsl(system: &Path, args: &[OsString], operation: &str) -> io::Result<()> {
+        let mut cmd = system_command(system, "wsl.exe");
+        // Do not time out or claim rollback after issuing a disk mutation.
+        // WSL's service may complete an operation after its CLI is interrupted.
+        let output = cmd.args(args).output().await?;
+        if !output.status.success() {
+            return Err(command_error(operation, &output));
+        }
+        Ok(())
+    }
+
+    pub async fn execute(command: DiskCommand) -> io::Result<Value> {
+        let system = system_dir()?;
+        match command {
+            DiskCommand::List => {
+                let mut disks: Vec<PhysicalDisk> = inventory(&system, DISK_INVENTORY).await?;
+                disks.sort_unstable_by_key(|disk| disk.number);
+                Ok(
+                    json!({"kind":"disk-list", "scope":"windows-inventory-not-wsl-mount-state", "disks":disks}),
+                )
+            }
+            DiskCommand::Mount(mut spec) => {
+                // Reject malformed requests before querying users' disk inventory.
+                mount_args(&spec)?;
+                spec.target = checked_target(&system, spec.target).await?;
+                run_wsl(&system, &mount_args(&spec)?, "WSL disk mount").await?;
+                Ok(json!({
+                    "kind": if spec.bare { "attached" } else { "mounted" },
+                    "target": path_arg(&spec.target)?.to_string_lossy(),
+                    "name": spec.name, "partition": spec.partition
+                }))
+            }
+            DiskCommand::Unmount(target) => {
+                unmount_args(&target)?;
+                let target = checked_target(&system, target).await?;
+                run_wsl(&system, &unmount_args(&target)?, "WSL disk unmount").await?;
+                Ok(json!({"kind":"unmounted","target":path_arg(&target)?.to_string_lossy()}))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data_mount(target: DiskTarget) -> MountSpec {
+        MountSpec {
+            target,
+            bare: false,
+            name: Some("data-volume".to_owned()),
+            partition: Some(3),
+            filesystem: Some("btrfs".to_owned()),
+            options: Some("subvol=@dell-home,compress=zstd:1".to_owned()),
+        }
+    }
+
+    #[test]
+    fn builds_physical_mount_with_exact_disk_and_options() -> io::Result<()> {
+        let args = mount_args(&data_mount(DiskTarget::Physical(5)))?;
+        assert_eq!(
+            args,
+            [
+                "--mount",
+                r"\\.\PHYSICALDRIVE5",
+                "--name",
+                "data-volume",
+                "--partition",
+                "3",
+                "--type",
+                "btrfs",
+                "--options",
+                "subvol=@dell-home,compress=zstd:1",
+            ]
+            .map(OsString::from)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vhd_bare_keeps_unicode_spaces_and_metacharacters_one_argument() -> io::Result<()> {
+        let target = DiskTarget::Vhd(PathBuf::from(r"C:\My Images\致钛 & Arch.VHDX"));
+        let spec = MountSpec {
+            target,
+            bare: true,
+            name: None,
+            partition: None,
+            filesystem: None,
+            options: None,
+        };
+        assert_eq!(
+            mount_args(&spec)?,
+            [
+                "--mount",
+                r"C:\My Images\致钛 & Arch.VHDX",
+                "--vhd",
+                "--bare"
+            ]
+            .map(OsString::from)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn never_uses_the_argumentless_unmount_form() -> io::Result<()> {
+        assert_eq!(
+            unmount_args(&DiskTarget::Physical(42))?,
+            ["--unmount", r"\\.\PHYSICALDRIVE42"].map(OsString::from)
+        );
+        let file = PathBuf::from(r"C:\My Images\致钛 & Arch.VHDX");
+        assert_eq!(
+            unmount_args(&DiskTarget::Vhd(file))?,
+            ["--unmount", r"C:\My Images\致钛 & Arch.VHDX"].map(OsString::from)
+        );
+        for value in ["", "--all", "..", "/dev/sda", "image.exe"] {
+            assert!(unmount_args(&DiskTarget::Vhd(value.into())).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_conflicting_bare_and_malformed_flags() {
+        let mut spec = data_mount(DiskTarget::Physical(5));
+        spec.bare = true;
+        assert!(mount_args(&spec).is_err());
+        spec.bare = false;
+        spec.partition = Some(0);
+        assert!(mount_args(&spec).is_err());
+        spec.partition = Some(3);
+        for name in [
+            "",
+            "..",
+            "../Windows",
+            "nested/name",
+            "--vhd",
+            "two words",
+            "a\n",
+        ] {
+            spec.name = Some(name.to_owned());
+            assert!(mount_args(&spec).is_err(), "{name:?}");
+        }
+        spec.name = None;
+        spec.filesystem = Some("--bare".into());
+        assert!(mount_args(&spec).is_err());
+    }
+
+    #[test]
+    fn options_never_select_other_devices_or_rewrite_the_mount_operation() {
+        for input in [
+            "device=/dev/sdd",
+            "bind",
+            "remount",
+            "rw",
+            "strip=1",
+            "subvol=/@root --bare",
+            "subvol=bad\nvalue",
+            "subvol=good,",
+        ] {
+            assert!(!valid_options(input), "{input:?}");
+        }
+        assert!(valid_options("subvol=archive/@pve,compress=zstd:1"));
+    }
+
+    fn disk(number: u32, is_boot: bool, is_system: bool, is_clustered: bool) -> PhysicalDisk {
+        PhysicalDisk {
+            number,
+            model: None,
+            size_bytes: None,
+            is_boot,
+            is_system,
+            is_clustered,
+            is_offline: None,
+        }
+    }
+
+    #[test]
+    fn physical_inventory_rejects_every_protected_and_ambiguous_disk() -> io::Result<()> {
+        let disks = [
+            disk(0, true, false, false),
+            disk(1, false, true, false),
+            disk(2, false, false, true),
+            disk(3, false, false, false),
+            disk(3, false, false, false),
+            disk(4, false, false, false),
+        ];
+        for number in 0..=3 {
+            assert_eq!(
+                authorize_physical_target(&disks, number)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        assert_eq!(
+            authorize_physical_target(&disks, 99).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        authorize_physical_target(&disks, 4)
+    }
+
+    #[test]
+    fn missing_protection_inventory_fails_closed() {
+        let disks = [disk(0, true, false, false), disk(1, false, false, false)];
+        assert_eq!(
+            authorize_physical_target(&disks, 1).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let missing_boot_flag = r#"[{"number":0,"is_system":false,"is_clustered":false}]"#;
+        assert!(serde_json::from_str::<Vec<PhysicalDisk>>(missing_boot_flag).is_err());
+    }
+}

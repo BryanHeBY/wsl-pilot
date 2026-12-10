@@ -242,7 +242,7 @@ component ExpandedActionIcons inherits VerticalLayout {
             icon_type: "fuchsia";
             icon_size: 18px;
             is_font_icon: true;
-            action_enabled: root.distro.status == "Stopped" && root.distro.version == "2" && !root.distro.pilot_busy;
+            action_enabled: root.distro.status == "Stopped" && root.distro.version == "2" && !root.distro.pilot_busy && !root.distro.compacting;
             tooltip: AppI18n.t(root.distro.compacting ? "distro.compacting" : root.distro.status != "Stopped" ? "distro.compress_requires_stopped" : root.distro.version != "2" ? "distro.compress_requires_wsl2" : "distro.compress", [AppI18n.version]);
             clicked => {
                 root.compress();
@@ -253,7 +253,8 @@ component ExpandedActionIcons inherits VerticalLayout {
             icon: "\u{E78C}";
             icon_type: "amber";
             is_font_icon: true;
-            tooltip: AppI18n.t("distro.export", [AppI18n.version]);
+            action_enabled: !root.distro.compacting;
+            tooltip: AppI18n.t(root.distro.compacting ? "distro.compact_action_locked" : "distro.export", [AppI18n.version]);
             clicked => {
                 root.export_distro();
             }
@@ -263,7 +264,8 @@ component ExpandedActionIcons inherits VerticalLayout {
             icon: "\u{E8DE}";
             icon_type: "purple";
             is_font_icon: true;
-            tooltip: AppI18n.t("distro.move", [AppI18n.version]);
+            action_enabled: !root.distro.compacting;
+            tooltip: AppI18n.t(root.distro.compacting ? "distro.compact_action_locked" : "distro.move", [AppI18n.version]);
             clicked => {
                 root.move_distro();
             }
@@ -274,7 +276,8 @@ component ExpandedActionIcons inherits VerticalLayout {
             icon_type: "mint";
             icon_size: 16px;
             is_font_icon: true;
-            tooltip: AppI18n.t("distro.clone", [AppI18n.version]);
+            action_enabled: !root.distro.compacting;
+            tooltip: AppI18n.t(root.distro.compacting ? "distro.compact_action_locked" : "distro.clone", [AppI18n.version]);
             clicked => {
                 root.clone();
             }
@@ -284,7 +287,8 @@ component ExpandedActionIcons inherits VerticalLayout {
             icon: "\u{E74D}";
             icon_type: "rose";
             is_font_icon: true;
-            tooltip: AppI18n.t("distro.delete", [AppI18n.version]);
+            action_enabled: !root.distro.compacting;
+            tooltip: AppI18n.t(root.distro.compacting ? "distro.compact_action_locked" : "distro.delete", [AppI18n.version]);
             clicked => {
                 root.delete_distro();
             }
@@ -294,7 +298,8 @@ component ExpandedActionIcons inherits VerticalLayout {
             icon: "\u{E713}";
             icon_type: "navigation";
             is_font_icon: true;
-            tooltip: AppI18n.t("distro.settings", [AppI18n.version]);
+            action_enabled: !root.distro.compacting;
+            tooltip: AppI18n.t(root.distro.compacting ? "distro.compact_action_locked" : "distro.settings", [AppI18n.version]);
             clicked => {
                 root.settings();
             }
@@ -304,7 +309,8 @@ component ExpandedActionIcons inherits VerticalLayout {
             icon: "\u{E835}";
             icon_type: "cyan";
             is_font_icon: true;
-            tooltip: AppI18n.t("distro.configs", [AppI18n.version]);
+            action_enabled: !root.distro.compacting;
+            tooltip: AppI18n.t(root.distro.compacting ? "distro.compact_action_locked" : "distro.configs", [AppI18n.version]);
             clicked => {
                 root.configs();
             }
@@ -383,6 +389,111 @@ component PreferenceSwitch inherits Rectangle {
     }
 }
 
+// Subordinate status in the expanded card; not a window-wide task or dialog.
+component CompactionStatus inherits Rectangle {
+    in property <Distro> distro;
+    private property <bool> known: root.distro.compact_percent >= 0;
+    private property <bool> complete: !root.distro.compacting && !root.distro.compact_failed && root.distro.compact_percent == 100;
+    private property <bool> failed: !root.distro.compacting && root.distro.compact_failed;
+    private property <int> percent: min(max(root.distro.compact_percent, 0), root.complete ? 100 : 99);
+    private property <string> label: AppI18n.t(root.failed ? "distro.compact_failed" : root.complete ? "distro.compact_complete" : "distro.compacting", [AppI18n.version]);
+    private property <string> ratio: root.known && !root.failed ? "\{root.percent}%" : "";
+    private property <string> trailing: root.distro.compacting && !root.known ? AppI18n.t("distro.compact_waiting_for_progress", [AppI18n.version]) : root.ratio;
+    private property <length> trailing_space: root.trailing == "" ? 0px : (root.ratio == "" ? 128px : 58px) * LayoutConstants.font-scale;
+    private property <color> ink: root.failed ? Theme.icon_color_danger : root.complete ? Theme.icon_color_success : Theme.text_primary;
+    private property <color> fill: root.complete ? Theme.icon_color_success : (Theme.dark_mode ? #60a5fa : Theme.accent);
+
+    accessible-role: groupbox;
+    accessible-label: root.label;
+    accessible-description: root.distro.compact_detail;
+
+    Rectangle {
+        x: 12px;
+        y: 0px;
+        width: parent.width - 24px;
+        height: 1px;
+        background: Theme.border_color;
+    }
+
+    Rectangle {
+        x: 12px;
+        y: 5px;
+        width: parent.width - 24px;
+        height: 19px;
+
+        Text {
+            x: AppI18n.is-rtl ? root.trailing_space : 0px;
+            width: parent.width - root.trailing_space;
+            height: parent.height;
+            text: root.complete && root.distro.compact_detail != "" ? root.label + " · " + root.distro.compact_detail : root.label;
+            font-size: 12px * LayoutConstants.font-scale;
+            font-family: Theme.default_font;
+            color: root.ink;
+            horizontal-alignment: AppI18n.is-rtl ? right : left;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.trailing != "": Text {
+            x: AppI18n.is-rtl ? 0px : parent.width - self.width;
+            width: root.trailing_space - 4px;
+            height: parent.height;
+            text: root.trailing;
+            font-size: (root.ratio == "" ? 11px : 12px) * LayoutConstants.font-scale;
+            font-weight: root.ratio == "" ? 400 : 600;
+            font-family: Theme.default_font;
+            color: root.ratio == "" ? Theme.text_secondary : root.fill;
+            horizontal-alignment: AppI18n.is-rtl ? left : right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    if !root.failed: Rectangle {
+        accessible-role: progress-indicator;
+        accessible-label: root.label;
+        accessible-value: root.ratio;
+        x: 12px;
+        y: 30px;
+        width: parent.width - 24px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.border_color;
+        clip: true;
+
+        if root.known: Rectangle {
+            x: AppI18n.is-rtl ? parent.width - self.width : 0px;
+            width: parent.width * (root.percent / 100.0);
+            height: parent.height;
+            border-radius: 2px;
+            background: root.fill;
+        }
+
+        if !root.known: Rectangle {
+            width: parent.width * 0.24;
+            height: parent.height;
+            // Forward and backward instead of jumping at the end of the track.
+            x: (parent.width - self.width) * (0.5 - 0.5 * cos(360deg * animation-tick() / 1.8s));
+            border-radius: 2px;
+            background: root.fill;
+        }
+    }
+
+    if root.failed: Text {
+        x: 12px;
+        y: 23px;
+        width: parent.width - 24px;
+        height: 17px;
+        text: root.distro.compact_detail != "" ? root.distro.compact_detail : AppI18n.t("distro.compact_failed_hint", [AppI18n.version]);
+        font-size: 11px * LayoutConstants.font-scale;
+        font-family: Theme.default_font;
+        color: Theme.text_secondary;
+        horizontal-alignment: AppI18n.is-rtl ? right : left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
 export component DistroCard inherits Rectangle {
     in property <Distro> distro;
     accessible-role: groupbox;
@@ -409,7 +520,9 @@ export component DistroCard inherits Rectangle {
     callback keepalive_clicked(bool);
     callback login_startup_clicked(bool);
     private property <bool> wrap_preferences: root.width < 450px * LayoutConstants.font-scale;
-    height: 48px + (wrap_preferences ? 62px : 36px) + (expanded ? 48px : 0px);
+    private property <bool> show_compaction: root.distro.compacting || root.distro.compact_failed || root.distro.compact_percent == 100;
+    private property <length> expanded_height: 48px + (root.show_compaction ? 43px : 0px);
+    height: 48px + (wrap_preferences ? 62px : 36px) + (expanded ? root.expanded_height : 0px);
     background: (distro.is_default && !sole_distro) ? (Theme.dark_mode ? #2b3c4e : #e6f4ff98) : Theme.card_bg;
     border-radius: 6px;
     border-width: 1px;
@@ -605,7 +718,7 @@ export component DistroCard inherits Rectangle {
         Rectangle {
             opacity: root.expanded ? 1 : 0;
             visible: root.expanded;
-            height: 48px;
+            height: root.expanded_height;
             Rectangle {
                 y: -1px;
                 width: 100%;
@@ -616,6 +729,8 @@ export component DistroCard inherits Rectangle {
                 border-width: 1px;
                 border-color: Theme.border_color;
                 HorizontalLayout {
+                    y: 0px;
+                    height: 48px;
                     padding-left: 12px;
                     padding-right: 12px;
 
@@ -685,6 +800,13 @@ export component DistroCard inherits Rectangle {
                             root.configs_clicked();
                         }
                     }
+                }
+
+                if root.expanded && root.show_compaction: CompactionStatus {
+                    y: 48px;
+                    width: parent.width;
+                    height: 43px;
+                    distro: root.distro;
                 }
             }
         }

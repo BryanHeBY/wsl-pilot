@@ -21,7 +21,7 @@ pub async fn stop_distro(_: &WslCommandExecutor, distro_name: &str) -> WslComman
     lifecycle_request(distro_name, Operation::Stop).await
 }
 
-async fn lifecycle_request(name: &str, operation: Operation) -> WslCommandResult<String> {
+pub(crate) async fn lifecycle_request(name: &str, operation: Operation) -> WslCommandResult<String> {
     match client::request(name, operation).await.and_then(client::status) {
         Ok(_) => WslCommandResult::success(String::new(), None),
         Err(error) => WslCommandResult::error(String::new(), error.to_string()),

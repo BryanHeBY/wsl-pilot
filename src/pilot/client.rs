@@ -73,10 +73,10 @@ pub async fn reply(pipe: &mut NamedPipeClient, operation: Operation) -> io::Resu
     let response: Response = if operation == Operation::Compact {
         read.await?
     } else {
-        let limit = if matches!(operation, Operation::Start | Operation::Logon { .. }) {
-            75
-        } else {
-            45
+        let limit = match operation {
+            Operation::Restart => 120,
+            Operation::Start | Operation::Logon { .. } => 75,
+            _ => 45,
         };
         time::timeout(Duration::from_secs(limit), read)
             .await

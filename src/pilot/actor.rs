@@ -5,7 +5,7 @@
 use std::{future::Future, io, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Mutex, OwnedMutexGuard, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{self, Instant, MissedTickBehavior},
 };
@@ -26,6 +26,9 @@ pub trait Backend: Send + Sync + 'static {
     fn terminate(&self) -> Work<io::Result<()>>;
     fn prepare_login(&self) -> Work<io::Result<()>>;
     fn compact(&self) -> Work<io::Result<()>>;
+    fn compact_with_progress(&self, _progress: watch::Sender<Option<u8>>) -> Work<io::Result<()>> {
+        self.compact()
+    }
 }
 
 pub struct Session {
@@ -36,17 +39,43 @@ pub struct Session {
 
 type Reply = oneshot::Sender<io::Result<bool>>;
 
+struct Request {
+    operation: Operation,
+    reply: Reply,
+    restart: Option<OwnedMutexGuard<()>>,
+}
+
 #[derive(Clone)]
 pub struct Client {
-    commands: mpsc::Sender<(Operation, Reply)>,
+    commands: mpsc::Sender<Request>,
     state: watch::Receiver<Status>,
+    restart: Arc<Mutex<()>>,
 }
 
 impl Client {
     pub async fn apply(&self, operation: Operation) -> io::Result<bool> {
+        let restart = if operation == Operation::Restart {
+            if self.state.borrow().operation != Activity::Idle {
+                return Err(operation_busy());
+            }
+            // The actor owns this reservation after enqueue. A dropped pipe/CLI
+            // waiter must not allow a second restart while the first is running.
+            Some(
+                self.restart
+                    .clone()
+                    .try_lock_owned()
+                    .map_err(|_| operation_busy())?,
+            )
+        } else {
+            None
+        };
         let (reply, result) = oneshot::channel();
         self.commands
-            .send((operation, reply))
+            .send(Request {
+                operation,
+                reply,
+                restart,
+            })
             .await
             .map_err(channel_closed)?;
         result.await.map_err(channel_closed)?
@@ -59,6 +88,10 @@ impl Client {
 
 fn channel_closed(_: impl std::fmt::Debug) -> io::Error {
     io::Error::other("WSL Pilot controller exited")
+}
+
+fn operation_busy() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "WSL operation in progress")
 }
 
 pub fn start<B: Backend>(backend: Arc<B>, path: PathBuf, legacy_login: bool) -> io::Result<Client> {
@@ -84,7 +117,11 @@ pub fn start<B: Backend>(backend: Arc<B>, path: PathBuf, legacy_login: bool) -> 
         compaction: None,
     };
     tokio::spawn(actor.run(requests));
-    Ok(Client { commands, state })
+    Ok(Client {
+        commands,
+        state,
+        restart: Arc::new(Mutex::new(())),
+    })
 }
 
 struct Actor<B> {
@@ -96,7 +133,17 @@ struct Actor<B> {
     child: Option<(Session, Instant, bool)>,
     retry: Option<(Instant, bool)>,
     failures: u32,
-    compaction: Option<(JoinHandle<io::Result<()>>, Reply)>,
+    compaction: Option<Compaction>,
+}
+
+struct Compaction {
+    task: JoinHandle<io::Result<()>>,
+    reply: Reply,
+    progress: watch::Receiver<Option<u8>>,
+}
+
+fn pending_compaction_percent(prior: Option<u8>, incoming: Option<u8>) -> Option<u8> {
+    prior.max(incoming.map(|value| value.min(99)))
 }
 
 impl<B: Backend> Actor<B> {
@@ -126,7 +173,7 @@ impl<B: Backend> Actor<B> {
         });
     }
 
-    async fn run(mut self, mut requests: mpsc::Receiver<(Operation, Reply)>) {
+    async fn run(mut self, mut requests: mpsc::Receiver<Request>) {
         if self.saved.pending_stop {
             // A crash before confirmation retains the stop barrier.
             if let Err(error) = self.stop().await {
@@ -140,7 +187,7 @@ impl<B: Backend> Actor<B> {
         loop {
             tokio::select! {
                 request = requests.recv() => {
-                    let Some((operation, reply)) = request else { break; };
+                    let Some(Request { operation, reply, restart }) = request else { break; };
                     if operation == Operation::Compact {
                         if let Err(error) = self.begin_compaction(reply).await {
                             let (reply, error) = *error;
@@ -149,17 +196,24 @@ impl<B: Backend> Actor<B> {
                     } else {
                         let result = self.apply(operation).await;
                         self.publish();
+                        drop(restart);
                         let _ = reply.send(result);
                     }
                 }
                 _ = tick.tick() => {
-                    if self.compaction.as_ref().is_some_and(|(task, _)| task.is_finished()) {
-                        let (task, reply) = self.compaction.take().unwrap();
+                    if self.compaction.as_ref().is_some_and(|work| work.task.is_finished()) {
+                        let Compaction { task, reply, .. } = self.compaction.take().unwrap();
                         let result = task.await.map_err(io::Error::other).and_then(|result| result);
                         self.status.actual = self.backend.observe().await;
                         self.status.operation = Activity::Idle;
+                        self.status.compact_percent = result.is_ok().then_some(100);
+                        self.status.compact_failed = result.is_err();
                         self.publish();
                         let _ = reply.send(result.map(|()| false));
+                    } else if let Some(work) = self.compaction.as_mut() {
+                        let sample = *work.progress.borrow_and_update();
+                        self.status.compact_percent =
+                            pending_compaction_percent(self.status.compact_percent, sample);
                     }
                     if self.compaction.is_none() {
                         self.check_child().await;
@@ -195,6 +249,7 @@ impl<B: Backend> Actor<B> {
         match operation {
             Operation::Start => self.start_instance(false).await?,
             Operation::Stop => self.stop().await?,
+            Operation::Restart => self.restart().await?,
             Operation::Keepalive(enabled) => {
                 if enabled
                     && !saved.preferences.keepalive
@@ -332,6 +387,12 @@ impl<B: Backend> Actor<B> {
             return Ok(());
         }
 
+        self.start_checked(login).await
+    }
+
+    async fn start_checked(&mut self, login: bool) -> io::Result<()> {
+        self.status.compact_percent = None;
+        self.status.compact_failed = false;
         self.status.operation = Activity::Starting;
         self.publish();
         if let Err(error) = self.backend.startup_mounts().await {
@@ -350,7 +411,56 @@ impl<B: Backend> Actor<B> {
         Ok(())
     }
 
+    async fn restart(&mut self) -> io::Result<()> {
+        if self.compaction.is_some() || self.saved.pending_stop {
+            return Err(operation_busy());
+        }
+        self.status.actual = self.backend.observe().await;
+        let result = match self.status.actual {
+            Actual::Unknown => Err(io::Error::other(
+                "could not confirm distribution state; not restarting",
+            )),
+            Actual::Stopped => {
+                // This also disarms any scheduled keepalive recovery from
+                // the previous instance before starting it deliberately.
+                self.release().await?;
+                self.start_checked(false).await
+            }
+            Actual::Running => {
+                self.status.operation = Activity::Stopping;
+                self.publish();
+                self.restart_running().await
+            }
+        };
+        self.status.operation = Activity::Idle;
+        result
+    }
+
+    async fn restart_running(&mut self) -> io::Result<()> {
+        // Fail before stopping the running instance when a configured
+        // startup dependency is already unavailable.
+        self.backend.startup_mounts().await.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("restart stopped before terminating: {error}"),
+            )
+        })?;
+        self.stop_inner(true).await?;
+        // This verifies again after termination; the required mount could
+        // disappear when the WSL instance (or its last user) exits.
+        self.start_checked(false).await.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("distribution stopped; subsequent start could not be confirmed: {error}"),
+            )
+        })
+    }
+
     async fn stop(&mut self) -> io::Result<()> {
+        self.stop_inner(false).await
+    }
+
+    async fn stop_inner(&mut self, strict: bool) -> io::Result<()> {
         if self.compaction.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -365,9 +475,15 @@ impl<B: Backend> Actor<B> {
         self.publish();
         // Even if releasing the client reports an error, terminate still has
         // to finish ahead of any successor command.
+        self.status.compact_percent = None;
+        self.status.compact_failed = false;
         let _ = self.release().await;
         let result = self.backend.terminate().await;
-        self.status.actual = self.backend.observe().await;
+        self.status.actual = if strict && result.is_ok() {
+            self.wait_for_stopped().await
+        } else {
+            self.backend.observe().await
+        };
         self.status.operation = Activity::Idle;
         if self.status.actual != Actual::Stopped {
             return result.and(Err(io::Error::other(
@@ -377,7 +493,20 @@ impl<B: Backend> Actor<B> {
         self.save(Saved {
             pending_stop: false,
             ..self.saved
-        })
+        })?;
+        if strict { result } else { Ok(()) }
+    }
+
+    async fn wait_for_stopped(&self) -> Actual {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match time::timeout_at(deadline, self.backend.observe()).await {
+                Ok(Actual::Stopped) => return Actual::Stopped,
+                Ok(actual) if Instant::now() >= deadline => return actual,
+                Ok(_) => time::sleep(Duration::from_millis(250)).await,
+                Err(_) => return Actual::Unknown,
+            }
+        }
     }
 
     async fn begin_compaction(&mut self, reply: Reply) -> Result<(), Box<(Reply, io::Error)>> {
@@ -387,6 +516,8 @@ impl<B: Backend> Actor<B> {
                 io::Error::new(io::ErrorKind::WouldBlock, "WSL operation in progress"),
             )));
         }
+        self.status.compact_percent = None;
+        self.status.compact_failed = false;
         self.status.actual = self.backend.observe().await;
         if self.status.actual != Actual::Stopped {
             self.publish();
@@ -396,10 +527,16 @@ impl<B: Backend> Actor<B> {
             )));
         }
         if let Err(error) = self.release().await {
+            self.publish();
             return Err(Box::new((reply, error)));
         }
-        let work = self.backend.compact();
-        self.compaction = Some((tokio::spawn(work), reply));
+        let (progress, samples) = watch::channel(None);
+        let work = self.backend.compact_with_progress(progress);
+        self.compaction = Some(Compaction {
+            task: tokio::spawn(work),
+            reply,
+            progress: samples,
+        });
         self.status.operation = Activity::Compacting;
         self.publish();
         Ok(())
@@ -422,9 +559,12 @@ mod tests {
         compactions: Arc<AtomicUsize>,
         crash: Arc<tokio::sync::Notify>,
         finish_disk: Arc<tokio::sync::Notify>,
+        fail_disk: AtomicBool,
         finish_stop: Arc<tokio::sync::Notify>,
         pause_stop: AtomicBool,
         block_startup_mounts: AtomicBool,
+        fail_stop: AtomicBool,
+        observe_unknown: AtomicBool,
     }
 
     impl Backend for Fake {
@@ -468,8 +608,11 @@ mod tests {
 
         fn observe(&self) -> Work<Actual> {
             let running = self.running.clone();
+            let unknown = self.observe_unknown.load(Ordering::SeqCst);
             Box::pin(async move {
-                if running.load(Ordering::SeqCst) {
+                if unknown {
+                    Actual::Unknown
+                } else if running.load(Ordering::SeqCst) {
                     Actual::Running
                 } else {
                     Actual::Stopped
@@ -489,12 +632,17 @@ mod tests {
             let running = self.running.clone();
             let finish = self.finish_stop.clone();
             let pause = self.pause_stop.load(Ordering::SeqCst);
+            let fail = self.fail_stop.load(Ordering::SeqCst);
             Box::pin(async move {
                 if pause {
                     finish.notified().await;
                 }
                 running.store(false, Ordering::SeqCst);
-                Ok(())
+                if fail {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
             })
         }
 
@@ -506,10 +654,26 @@ mod tests {
         fn compact(&self) -> Work<io::Result<()>> {
             let compactions = self.compactions.clone();
             let finish = self.finish_disk.clone();
+            let fail = self.fail_disk.load(Ordering::SeqCst);
             Box::pin(async move {
                 compactions.fetch_add(1, Ordering::SeqCst);
                 finish.notified().await;
-                Ok(())
+                if fail {
+                    Err(io::Error::other("fixture disk failed"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn compact_with_progress(
+            &self,
+            progress: watch::Sender<Option<u8>>,
+        ) -> Work<io::Result<()>> {
+            let work = self.compact();
+            Box::pin(async move {
+                progress.send_replace(Some(42));
+                work.await
             })
         }
     }
@@ -521,6 +685,52 @@ mod tests {
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
         Ok(*found)
+    }
+
+    #[test]
+    fn a_pending_native_sample_is_never_completion_or_a_regression() {
+        assert_eq!(pending_compaction_percent(None, None), None);
+        assert_eq!(pending_compaction_percent(None, Some(100)), Some(99));
+        assert_eq!(pending_compaction_percent(Some(63), Some(12)), Some(63));
+        assert_eq!(pending_compaction_percent(Some(63), None), Some(63));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn publishes_compaction_from_its_actor_to_all_observers() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fake = Arc::new(Fake::default());
+        let client = start(fake.clone(), dir.path().join("Arch"), false)?;
+        for failed in [false, true] {
+            fake.fail_disk.store(failed, Ordering::SeqCst);
+            let job = tokio::spawn({
+                let client = client.clone();
+                async move { client.apply(Operation::Compact).await }
+            });
+            let active = wait(&client, |state| {
+                state.operation == Activity::Compacting && state.compact_percent == Some(42)
+            })
+            .await?;
+            assert!(!active.compact_failed);
+            assert_eq!(client.subscribe().borrow().compact_percent, Some(42));
+            fake.finish_disk.notify_one();
+            assert_eq!(job.await.map_err(io::Error::other)?.is_err(), failed);
+            let terminal = *client.subscribe().borrow();
+            assert_eq!(terminal.operation, Activity::Idle);
+            assert_eq!(terminal.compact_percent, (!failed).then_some(100));
+            assert_eq!(terminal.compact_failed, failed);
+            if !failed {
+                fake.running.store(true, Ordering::SeqCst);
+                assert!(client.apply(Operation::Compact).await.is_err());
+                let after_rejection = *client.subscribe().borrow();
+                assert_eq!(after_rejection.actual, Actual::Running);
+                assert_eq!(after_rejection.compact_percent, None);
+                assert!(!after_rejection.compact_failed);
+                fake.running.store(false, Ordering::SeqCst);
+            }
+        }
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -664,6 +874,142 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn restart_remains_serialized_even_when_the_client_disconnects() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Arch");
+        let fake = Arc::new(Fake::default());
+        fake.running.store(true, Ordering::SeqCst);
+        fake.pause_stop.store(true, Ordering::SeqCst);
+        let client = start(fake.clone(), path.clone(), false)?;
+        client.apply(Operation::LoginStartup(true)).await?;
+        wait(&client, |s| s.keepalive == Keepalive::Running).await?;
+
+        let restart = tokio::spawn({
+            let client = client.clone();
+            async move { client.apply(Operation::Restart).await }
+        });
+        wait(&client, |s| s.operation == Activity::Stopping).await?;
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        assert!(journal::read(&path, false)?.pending_stop);
+        restart.abort();
+        assert!(restart.await.unwrap_err().is_cancelled());
+
+        assert_eq!(
+            client.apply(Operation::Restart).await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let queued_start = tokio::spawn({
+            let client = client.clone();
+            async move { client.apply(Operation::Start).await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.spawns.load(Ordering::SeqCst), 1);
+        fake.finish_stop.notify_one();
+        queued_start.await??;
+        let status = wait(&client, |s| {
+            s.operation == Activity::Idle && s.actual == Actual::Running
+        })
+        .await?;
+        assert!(status.keepalive_enabled && status.login_startup);
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.spawns.load(Ordering::SeqCst), 2);
+        assert!(!journal::read(&path, false)?.pending_stop);
+        assert_eq!(journal::read(&path, false)?.preferences.login, Login::Pilot);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_rejects_missing_mount_before_stopping_a_live_instance() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Arch");
+        let fake = Arc::new(Fake::default());
+        fake.running.store(true, Ordering::SeqCst);
+        let client = start(fake.clone(), path.clone(), false)?;
+        client.apply(Operation::Keepalive(true)).await?;
+        wait(&client, |s| s.keepalive == Keepalive::Running).await?;
+        fake.block_startup_mounts.store(true, Ordering::SeqCst);
+
+        let error = client.apply(Operation::Restart).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("before terminating"));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.live.load(Ordering::SeqCst), 1);
+        assert!(fake.running.load(Ordering::SeqCst));
+        assert!(!journal::read(&path, false)?.pending_stop);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_rechecks_required_mounts_after_stop() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Arch");
+        let fake = Arc::new(Fake::default());
+        fake.running.store(true, Ordering::SeqCst);
+        fake.pause_stop.store(true, Ordering::SeqCst);
+        let client = start(fake.clone(), path.clone(), false)?;
+        client.apply(Operation::Keepalive(true)).await?;
+
+        let restart = tokio::spawn({
+            let client = client.clone();
+            async move { client.apply(Operation::Restart).await }
+        });
+        wait(&client, |s| s.operation == Activity::Stopping).await?;
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        fake.block_startup_mounts.store(true, Ordering::SeqCst);
+        fake.finish_stop.notify_one();
+
+        let error = restart.await?.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("distribution stopped"));
+        assert!(!fake.running.load(Ordering::SeqCst));
+        assert!(!journal::read(&path, false)?.pending_stop);
+        time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.spawns.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_never_starts_after_a_failed_terminate() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Arch");
+        let fake = Arc::new(Fake::default());
+        fake.running.store(true, Ordering::SeqCst);
+        fake.fail_stop.store(true, Ordering::SeqCst);
+        let client = start(fake.clone(), path.clone(), false)?;
+        assert_eq!(
+            client.apply(Operation::Restart).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!journal::read(&path, false)?.pending_stop);
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_fails_on_unknown_state_and_starts_a_confirmed_stopped_instance()
+    -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fake = Arc::new(Fake::default());
+        let client = start(fake.clone(), dir.path().join("Arch"), false)?;
+        fake.observe_unknown.store(true, Ordering::SeqCst);
+        let error = client.apply(Operation::Restart).await.unwrap_err();
+        assert!(error.to_string().contains("could not confirm"));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+
+        fake.observe_unknown.store(false, Ordering::SeqCst);
+        client.apply(Operation::Restart).await?;
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn compaction_rejects_running_and_blocks_manual_start_and_retry() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let fake = Arc::new(Fake::default());
@@ -682,10 +1028,12 @@ mod tests {
         });
         let busy = wait(&client, |s| s.operation == Activity::Compacting).await?;
         assert_eq!(busy.keepalive, Keepalive::Waiting);
-        assert_eq!(
-            client.apply(Operation::Start).await.unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        for operation in [Operation::Start, Operation::Restart] {
+            assert_eq!(
+                client.apply(operation).await.unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
         time::sleep(Duration::from_secs(8)).await;
         assert_eq!(fake.spawns.load(Ordering::SeqCst), 1);
         assert_eq!(fake.compactions.load(Ordering::SeqCst), 1);

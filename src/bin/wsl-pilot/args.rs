@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::{io, path::PathBuf};
+
+pub const HELP: &str = "Usage: wsl-pilot list [--json]
+       wsl-pilot {status|start|stop|restart|watch|compact} DISTRO [--json]
+       wsl-pilot {keepalive|login-startup} DISTRO {status|enable|disable} [--json]
+       wsl-pilot distro list [--json]
+       wsl-pilot distro {show|set-default} DISTRO [--json]
+       wsl-pilot distro export DISTRO FILE --vhd [--json]
+       wsl-pilot distro import DISTRO INSTALL-DIR FILE [--version {1|2}] [--vhd] [--json]
+       wsl-pilot disk list [--json]
+       wsl-pilot disk mount {physical INDEX|vhd PATH} [--bare | --name NAME --partition N --type FS --options OPTIONS] [--json]
+       wsl-pilot disk unmount {physical INDEX|vhd PATH} [--json]
+       wsl-pilot daemon run
+       wsl-pilot daemon login-task {status|enable|disable}";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    Physical(u32),
+    Vhd(PathBuf),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MountOptions {
+    pub bare: bool,
+    pub name: Option<String>,
+    pub partition: Option<u32>,
+    pub filesystem: Option<String>,
+    pub options: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DiskArgs {
+    List,
+    Mount(Target, MountOptions),
+    Unmount(Target),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DistroArgs {
+    List,
+    Detail(String),
+    SetDefault(String),
+    Export {
+        name: String,
+        file: PathBuf,
+        vhd: bool,
+    },
+    Import {
+        name: String,
+        install: PathBuf,
+        file: PathBuf,
+        version: Option<u8>,
+        vhd: bool,
+    },
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+pub fn distro(value: &str) -> io::Result<&str> {
+    if value.is_empty()
+        || value.trim() != value
+        || value.starts_with("--")
+        || value.len() > 512
+        || value.chars().any(char::is_control)
+    {
+        return Err(invalid("expected an exact distribution name"));
+    }
+    Ok(value)
+}
+
+pub fn output_format<'a, 'b>(words: &'a [&'b str]) -> io::Result<(&'a [&'b str], bool)> {
+    let (words, json) = words
+        .strip_suffix(&["--json"])
+        .map_or((words, false), |rest| (rest, true));
+    if words.contains(&"--json") || (json && words.is_empty()) {
+        return Err(invalid(
+            "--json may appear only once, at the end of a command",
+        ));
+    }
+    Ok((words, json))
+}
+
+fn value<'a>(value: &'a str, label: &str) -> io::Result<&'a str> {
+    if value.trim().is_empty() || value.starts_with("--") || value.chars().any(char::is_control) {
+        return Err(invalid(format!("expected a value for {label}")));
+    }
+    Ok(value)
+}
+
+fn number(value: &str, label: &str) -> io::Result<u32> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid(format!("{label} must be an unsigned integer")));
+    }
+    value
+        .parse()
+        .map_err(|_| invalid(format!("{label} is out of range")))
+}
+
+fn target(kind: &str, identifier: &str) -> io::Result<Target> {
+    match kind {
+        "physical" => Ok(Target::Physical(number(identifier, "physical disk index")?)),
+        "vhd" => Ok(Target::Vhd(PathBuf::from(value(identifier, "VHD path")?))),
+        _ => Err(invalid("expected physical INDEX or vhd PATH")),
+    }
+}
+
+pub fn distro_command(words: &[&str]) -> io::Result<DistroArgs> {
+    match words {
+        ["list"] => Ok(DistroArgs::List),
+        ["show", name] => Ok(DistroArgs::Detail(distro(name)?.to_owned())),
+        ["set-default", name] => Ok(DistroArgs::SetDefault(distro(name)?.to_owned())),
+        ["export", name, file, "--vhd"] => Ok(DistroArgs::Export {
+            name: distro(name)?.to_owned(),
+            file: value(file, "export path")?.into(),
+            vhd: true,
+        }),
+        ["export", ..] => Err(invalid(
+            "safe export requires DISTRO FILE --vhd; tar export is not available",
+        )),
+        ["import", name, install, file, flags @ ..] => {
+            let name = distro(name)?.to_owned();
+            let install = PathBuf::from(value(install, "installation directory")?);
+            let file = PathBuf::from(value(file, "import file")?);
+            let mut version = None;
+            let mut vhd = false;
+            let mut rest = flags;
+            while !rest.is_empty() {
+                rest = match rest {
+                    ["--vhd", tail @ ..] if !vhd => {
+                        vhd = true;
+                        tail
+                    }
+                    ["--version", item @ ("1" | "2"), tail @ ..] if version.is_none() => {
+                        version = Some(if *item == "1" { 1 } else { 2 });
+                        tail
+                    }
+                    _ => return Err(invalid("invalid, repeated or incomplete import option")),
+                };
+            }
+            if vhd && version == Some(1) {
+                return Err(invalid("VHD imports require WSL 2"));
+            }
+            Ok(DistroArgs::Import {
+                name,
+                install,
+                file,
+                version,
+                vhd,
+            })
+        }
+        _ => Err(invalid(
+            "expected distro list, show, set-default, export, or import",
+        )),
+    }
+}
+
+pub fn disk(words: &[&str]) -> io::Result<DiskArgs> {
+    match words {
+        ["list"] => Ok(DiskArgs::List),
+        ["unmount", kind, identifier] => Ok(DiskArgs::Unmount(target(kind, identifier)?)),
+        ["mount", kind, identifier, flags @ ..] => {
+            let target = target(kind, identifier)?;
+            let mut options = MountOptions::default();
+            let mut rest = flags;
+            while !rest.is_empty() {
+                rest = match rest {
+                    ["--bare", tail @ ..] if !options.bare => {
+                        options.bare = true;
+                        tail
+                    }
+                    ["--name", item, tail @ ..] if options.name.is_none() => {
+                        options.name = Some(value(item, "--name")?.to_owned());
+                        tail
+                    }
+                    ["--partition", item, tail @ ..] if options.partition.is_none() => {
+                        let part = number(item, "partition")?;
+                        if part == 0 {
+                            return Err(invalid("partition must start at 1"));
+                        }
+                        options.partition = Some(part);
+                        tail
+                    }
+                    ["--type", item, tail @ ..] if options.filesystem.is_none() => {
+                        options.filesystem = Some(value(item, "--type")?.to_owned());
+                        tail
+                    }
+                    ["--options", item, tail @ ..] if options.options.is_none() => {
+                        options.options = Some(value(item, "--options")?.to_owned());
+                        tail
+                    }
+                    _ => {
+                        return Err(invalid(format!(
+                            "unknown, repeated, or incomplete option: {}",
+                            rest[0]
+                        )));
+                    }
+                }
+            }
+            if options.bare
+                && (options.name.is_some()
+                    || options.partition.is_some()
+                    || options.filesystem.is_some()
+                    || options.options.is_some())
+            {
+                return Err(invalid(
+                    "--bare cannot be combined with filesystem mount options",
+                ));
+            }
+            Ok(DiskArgs::Mount(target, options))
+        }
+        _ => Err(invalid(
+            "expected disk list, mount TARGET, or unmount TARGET",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_lists_the_added_commands_and_explicit_disk_targets() {
+        for term in [
+            "restart",
+            "compact",
+            "disk list",
+            "disk mount",
+            "disk unmount",
+            "physical INDEX",
+            "vhd PATH",
+            "--json",
+        ] {
+            assert!(HELP.contains(term), "CLI help omitted {term}");
+        }
+    }
+
+    #[test]
+    fn distro_transfers_require_explicit_exact_names_and_destinations() {
+        let name = "School Arch";
+        let input = r"D:\Data Images\学校.vhdx";
+        let install = r"D:\WSL Profiles\New Arch";
+        assert_eq!(
+            distro_command(&["show", name]).unwrap(),
+            DistroArgs::Detail(name.into())
+        );
+        assert_eq!(
+            distro_command(&["export", name, input, "--vhd"]).unwrap(),
+            DistroArgs::Export {
+                name: name.into(),
+                file: input.into(),
+                vhd: true
+            }
+        );
+        assert_eq!(
+            distro_command(&["import", name, install, input, "--vhd", "--version", "2"]).unwrap(),
+            DistroArgs::Import {
+                name: name.into(),
+                install: install.into(),
+                file: input.into(),
+                version: Some(2),
+                vhd: true
+            }
+        );
+        for args in [
+            vec!["import", name, install],
+            vec!["import", name, install, input, "--vhd", "--version", "1"],
+            vec!["import", name, install, input, "--vhd", "--vhd"],
+            vec!["import", name, install, input, "--version", "3"],
+            vec!["export", name, "--shutdown"],
+            vec!["export", name, input, "--vhd", "--vhd"],
+            vec!["set-default", ""],
+            vec!["show", "--all"],
+        ] {
+            assert!(distro_command(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_named_partition_and_preserves_a_vhd_path_as_one_argument() {
+        let path = r"D:\Data Images\致钛 & lab.vhdx";
+        let result = disk(&[
+            "mount",
+            "vhd",
+            path,
+            "--type",
+            "btrfs",
+            "--name",
+            "lab",
+            "--partition",
+            "3",
+            "--options",
+            "compress=zstd:1,subvol=@data",
+        ])
+        .unwrap();
+        assert_eq!(
+            result,
+            DiskArgs::Mount(
+                Target::Vhd(path.into()),
+                MountOptions {
+                    bare: false,
+                    name: Some("lab".into()),
+                    partition: Some(3),
+                    filesystem: Some("btrfs".into()),
+                    options: Some("compress=zstd:1,subvol=@data".into()),
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn never_builds_a_global_detach_or_interprets_flag_as_a_target() {
+        for args in [
+            vec!["unmount"],
+            vec!["unmount", "vhd"],
+            vec!["unmount", "physical", ""],
+            vec!["unmount", "vhd", "--all"],
+            vec!["unmount", "physical", "all"],
+            vec!["unmount", "physical", "-1"],
+            vec!["unmount", "physical", "4294967296"],
+            vec!["mount", "vhd", ""],
+            vec!["mount", "vhd", "--shutdown"],
+        ] {
+            assert!(disk(&args).is_err(), "{args:?}");
+        }
+        assert_eq!(
+            disk(&["unmount", "physical", "12"]).unwrap(),
+            DiskArgs::Unmount(Target::Physical(12))
+        );
+    }
+
+    #[test]
+    fn conflicting_duplicate_and_incomplete_mount_options_fail() {
+        for flags in [
+            vec!["--bare", "--name", "x"],
+            vec!["--bare", "--partition", "1"],
+            vec!["--bare", "--type", "btrfs"],
+            vec!["--bare", "--options", "subvol=@"],
+            vec!["--bare", "--bare"],
+            vec!["--name"],
+            vec!["--name", "--bare"],
+            vec!["--type", "ext4", "--type", "xfs"],
+            vec!["--partition", "0"],
+            vec!["--bad"],
+        ] {
+            let mut args = vec!["mount", "physical", "2"];
+            args.extend(flags);
+            assert!(disk(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn finds_json_only_at_the_end_and_rejects_bad_distro_names() {
+        assert_eq!(
+            output_format(&["start", "Arch", "--json"]).unwrap(),
+            (&["start", "Arch"][..], true)
+        );
+        assert!(output_format(&["--json", "list"]).is_err());
+        assert!(output_format(&["--json", "--json"]).is_err());
+        assert!(output_format(&["--json"]).is_err());
+        assert_eq!(distro("Work Arch").unwrap(), "Work Arch");
+        assert!(distro("--shutdown").is_err());
+        assert!(distro("Arch\n").is_err());
+    }
+}

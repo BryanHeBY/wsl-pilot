@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+#[cfg(any(windows, test))]
+#[path = "wsl-pilot/args.rs"]
+mod cli_args;
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("WSL Pilot requires Windows.");
@@ -27,18 +31,22 @@ mod windows_cli {
         protocol::{self, Operation, Request, Response},
     };
 
-    const HELP: &str = "Usage: wsl-pilot {status|start|stop|watch} DISTRO [--json]
-       wsl-pilot {keepalive|login-startup} DISTRO {status|enable|disable} [--json]
-       wsl-pilot daemon run
-       wsl-pilot daemon login-task {status|enable|disable}";
+    use super::cli_args::{self, DiskArgs, DistroArgs, HELP, Target};
 
     pub async fn run() -> io::Result<()> {
-        let args: Vec<_> = std::env::args().skip(1).collect();
+        let args = std::env::args_os()
+            .skip(1)
+            .map(|value| {
+                value.into_string().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "arguments must be valid Unicode",
+                    )
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let words: Vec<_> = args.iter().map(String::as_str).collect();
-        let (words, json) = match words.strip_suffix(&["--json"]) {
-            Some(words) => (words, true),
-            None => (words.as_slice(), false),
-        };
+        let (words, json) = cli_args::output_format(&words)?;
         let (operation, distro) = match words {
             [] | ["--help" | "-h"] => {
                 println!("{HELP}");
@@ -47,6 +55,23 @@ mod windows_cli {
             ["--version" | "-V"] => {
                 println!("wsl-pilot {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
+            }
+            ["list"] => {
+                let names = wsl_pilot::pilot::wsl::registered_names().await?;
+                if json {
+                    write_value(&names, true)?;
+                } else {
+                    for name in names {
+                        println!("{name}");
+                    }
+                }
+                return Ok(());
+            }
+            ["distro", args @ ..] => {
+                return distro_command(cli_args::distro_command(args)?, json).await;
+            }
+            ["disk", disk_args @ ..] => {
+                return disk_command(cli_args::disk(disk_args)?, json).await;
             }
             ["daemon", "run"] => return daemon::run().await,
             ["daemon", "login-task", action] | ["autostart", action] => {
@@ -58,6 +83,8 @@ mod windows_cli {
             ["watch", distro] => (Operation::Watch, *distro),
             ["start", distro] => (Operation::Start, *distro),
             ["stop", distro] => (Operation::Stop, *distro),
+            ["restart", distro] => (Operation::Restart, *distro),
+            ["compact", distro] => (Operation::Compact, *distro),
             ["keepalive", distro, action @ ("enable" | "disable")] => {
                 (Operation::Keepalive(*action == "enable"), *distro)
             }
@@ -66,6 +93,10 @@ mod windows_cli {
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, HELP)),
         };
+        let distro = cli_args::distro(distro)?;
+        if operation == Operation::Compact && !json {
+            return compact(distro).await;
+        }
         if operation != Operation::Watch {
             return show(client::request(distro, operation).await?, json);
         }
@@ -79,6 +110,108 @@ mod windows_cli {
         loop {
             show(protocol::read(&mut pipe).await?, json)?;
         }
+    }
+
+    async fn compact(distro: &str) -> io::Result<()> {
+        use protocol::Activity;
+        use std::time::Duration;
+
+        let work = client::request(distro, Operation::Compact);
+        tokio::pin!(work);
+        let mut poll = tokio::time::interval(Duration::from_millis(750));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last = None;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut work => {
+                    let reply = result?;
+                    let (state, _) = client::status(reply.clone())?;
+                    if state.compact_percent == Some(100) {
+                        eprintln!("Compaction complete: 100%");
+                    }
+                    return show(reply, false);
+                }
+                _ = poll.tick() => {
+                    // Observing progress is best effort; the daemon still owns
+                    // compaction and its final reply if an observer fails.
+                    if let Ok(Ok(reply)) = tokio::time::timeout(
+                        Duration::from_millis(600),
+                        client::request(distro, Operation::Status),
+                    ).await
+                    && let Ok((state, _)) = client::status(reply)
+                    && state.operation == Activity::Compacting
+                    && last != Some(state.compact_percent)
+                    {
+                        last = Some(state.compact_percent);
+                        if let Some(percent) = state.compact_percent {
+                            eprintln!("Compacting {distro}: {percent}%");
+                        } else {
+                            eprintln!("Compacting {distro}…");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_value(value: &impl serde::Serialize, json: bool) -> io::Result<()> {
+        let output = if json {
+            serde_json::to_string(value)
+        } else {
+            serde_json::to_string_pretty(value)
+        };
+        println!("{}", output.map_err(io::Error::other)?);
+        Ok(())
+    }
+
+    async fn distro_command(args: DistroArgs, json: bool) -> io::Result<()> {
+        use wsl_pilot::pilot::distro_cli::{DistroCommand, ExportSpec, ImportSpec, execute};
+
+        let command = match args {
+            DistroArgs::List => DistroCommand::List,
+            DistroArgs::Detail(name) => DistroCommand::Detail(name),
+            DistroArgs::SetDefault(name) => DistroCommand::SetDefault(name),
+            DistroArgs::Export { name, file, vhd } => {
+                DistroCommand::Export(ExportSpec { name, file, vhd })
+            }
+            DistroArgs::Import {
+                name,
+                install,
+                file,
+                version,
+                vhd,
+            } => DistroCommand::Import(ImportSpec {
+                name,
+                install,
+                file,
+                version,
+                vhd,
+            }),
+        };
+        write_value(&execute(command).await?, json)
+    }
+
+    async fn disk_command(args: DiskArgs, json: bool) -> io::Result<()> {
+        use wsl_pilot::pilot::disk_cli::{DiskCommand, DiskTarget, MountSpec, execute};
+
+        let target = |target| match target {
+            Target::Physical(number) => DiskTarget::Physical(number),
+            Target::Vhd(path) => DiskTarget::Vhd(path),
+        };
+        let command = match args {
+            DiskArgs::List => DiskCommand::List,
+            DiskArgs::Unmount(disk) => DiskCommand::Unmount(target(disk)),
+            DiskArgs::Mount(disk, options) => DiskCommand::Mount(MountSpec {
+                target: target(disk),
+                bare: options.bare,
+                name: options.name,
+                partition: options.partition,
+                filesystem: options.filesystem,
+                options: options.options,
+            }),
+        };
+        write_value(&execute(command).await?, json)
     }
 
     async fn daemon_login_task(action: &str) -> io::Result<()> {
@@ -124,6 +257,15 @@ mod windows_cli {
                     "not running"
                 },
             );
+            if status.operation == protocol::Activity::Compacting {
+                if let Some(percent) = status.compact_percent {
+                    println!("Compacting: {percent}%");
+                } else {
+                    println!("Compacting…");
+                }
+            } else if status.compact_failed {
+                println!("Last compaction failed.");
+            }
             if enabled_keepalive {
                 println!("Keepalive was also enabled for this distribution.");
             }

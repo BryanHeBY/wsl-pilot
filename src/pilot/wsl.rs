@@ -165,6 +165,12 @@ mod tests {
     }
 }
 
+/// Get the current backing-file length without booting the distribution.
+pub fn registered_disk_size(distro: &str) -> io::Result<u64> {
+    let path = super::disks::registered_disk(distro)?;
+    Ok(std::fs::metadata(path)?.len())
+}
+
 #[derive(Clone)]
 pub struct Native {
     distro: String,
@@ -186,18 +192,9 @@ impl Native {
     }
 
     async fn require_stopped(distro: &str) -> io::Result<()> {
-        let mut list = command()?;
-        list.args(["--list", "--verbose"]);
-        let output = timed_output(list, 5).await?;
-        let output = checked(output, "list distributions")?;
-        let text = decode_output(&output.stdout)?;
-        if text.lines().skip(1).any(|line| {
-            let line = line.trim().trim_start_matches('*').trim_start();
-            line.strip_prefix(distro).is_some_and(|suffix| {
-                suffix.starts_with(char::is_whitespace)
-                    && suffix.split_ascii_whitespace().eq(["Stopped", "2"])
-            })
-        }) {
+        // The name-only list is not localized. The separately validated
+        // registry entry proves this exact distribution is WSL 2.
+        if Self::status(distro).await == Actual::Stopped {
             Ok(())
         } else {
             Err(io::Error::other(
@@ -440,13 +437,25 @@ impl super::actor::Backend for Native {
     }
 
     fn compact(&self) -> super::actor::Work<io::Result<()>> {
+        let (progress, _) = tokio::sync::watch::channel(None);
+        self.compact_with_progress(progress)
+    }
+
+    fn compact_with_progress(
+        &self,
+        progress: tokio::sync::watch::Sender<Option<u8>>,
+    ) -> super::actor::Work<io::Result<()>> {
         let distro = self.distro.clone();
         Box::pin(async move {
-            let path = super::disks::registered_disk(&distro)?;
+            let path = super::disks::registered_wsl2_disk(&distro)?;
             Self::require_stopped(&distro).await?;
-            tokio::task::spawn_blocking(move || super::disks::compact(&path))
-                .await
-                .map_err(io::Error::other)?
+            tokio::task::spawn_blocking(move || {
+                super::disks::compact_with_progress(&path, |sample| {
+                    progress.send_replace(sample);
+                })
+            })
+            .await
+            .map_err(io::Error::other)?
         })
     }
 }
