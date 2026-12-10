@@ -44,19 +44,42 @@ partition = 1                   # omit for a whole-disk filesystem
 filesystem = "ext4"             # omit to use WSL's default
 ```
 
-Omit `vhd`, `partition` and `filesystem` to require an existing physical or
-externally mounted disk. Set its name when mounting it; Pilot verifies it at
-`/mnt/wsl/<name>`. It does not auto-attach physical disk numbers, request
-elevation, or use a directory-exists check. If Windows needs elevated access,
-mount it separately from an authorized administrator session.
+For a GPT physical disk, bind the policy to the stable partition GUID and use the
+filesystem UUID already configured in the distro's `/etc/fstab`:
 
-Pilot uses the WSL system distribution and `findmnt` to check the actual mount and
-its filesystem UUID, without booting Arch. A new VHD mount is checked again after
-the mount command. Missing data, a different filesystem, a failed probe or
-timeout prevents startup; an already mounted matching filesystem is left alone.
-The checks apply to GUI/CLI starts, login startup and keepalive recovery. Existing
-running distros are not forcibly stopped. Windows shortcuts and direct
-`wsl.exe -d Arch` do not go through Pilot. Unconfigured distros behave as before.
+```toml
+[[mount]]
+distro = "Arch"
+name = "home-disk"                                        # descriptive, not a mount path
+physical_partuuid = "fedcba98-7654-4321-8765-abcdef012345" # replace with actual GPT PARTUUID
+uuid = "12345678-1234-1234-1234-123456789abc"               # filesystem UUID, not PARTUUID
+filesystem = "btrfs"
+```
+
+Do not specify `vhd` or `partition` in a physical entry. Pilot verifies the partition
+GUID, filesystem UUID and type in the WSL system distribution without starting the target
+distro. If not attached, it looks up the physical disk by GPT GUID on Windows, rejects
+ambiguous disks and Windows boot/system, clustered or mounted disks, and requests
+`--bare` only. It verifies identity again afterwards. The distro still mounts its own
+subvolume at `/home` according to its own configuration. Pilot will not detach or remount
+a different filesystem. Physical device attachment is shared across WSL 2.
+
+Pilot does not request elevation or alter the Windows login task's least-privilege
+setting. If the disk is already attached from an authorized administrator session or
+a separately approved mount-only startup mechanism, ordinary Pilot startup can verify it.
+Otherwise bare attachment can succeed only if the Pilot process already has Windows
+permission to attach the disk. A denied attachment blocks startup. After the disk
+becomes available, a new explicit Pilot start immediately rechecks the policy; no timer
+or approval prompt is needed for that check.
+
+Without either `vhd` or `physical_partuuid`, the entry checks an externally managed
+mount at `/mnt/wsl/<name>`; omit `partition` and `filesystem` in that case.
+VHD and external mounts use `findmnt` to verify the actual mount and its filesystem
+UUID. A new VHD mount is checked again after the mount command. A missing required
+disk, a mismatch, a failed probe or timeout prevents startup; an already matching
+filesystem is left alone. The checks apply to GUI/CLI starts, login startup and
+keepalive recovery. Existing running distros are not forcibly stopped. Windows shortcuts
+and direct `wsl.exe -d Arch` do not go through Pilot. Unconfigured distros behave as before.
 
 ## 🌍 Language Support
 

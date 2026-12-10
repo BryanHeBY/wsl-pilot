@@ -212,6 +212,73 @@ fn authorize_physical_target(disks: &[PhysicalDisk], number: u32) -> io::Result<
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct StartupPhysicalInventory {
+    disks: Vec<PhysicalDisk>,
+    partitions: Vec<StartupPartition>,
+}
+
+#[derive(serde::Deserialize)]
+struct StartupPartition {
+    disk_number: u32,
+    partition_number: u32,
+    gpt_guid: Option<String>,
+    is_boot: bool,
+    is_system: bool,
+    has_windows_mount: bool,
+}
+
+fn resolve_startup_disk(inventory: &StartupPhysicalInventory, guid: &str) -> io::Result<u32> {
+    if !super::startup_mounts::gpt_guid(guid) {
+        return Err(invalid("an exact non-nil GPT partition GUID is required"));
+    }
+    let mut matches = inventory.partitions.iter().filter(|p| {
+        p.gpt_guid.as_deref().is_some_and(|id| {
+            id.strip_prefix('{')
+                .and_then(|id| id.strip_suffix('}'))
+                .unwrap_or(id)
+                .eq_ignore_ascii_case(guid)
+        })
+    });
+    let partition = matches.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "configured GPT partition not found in Windows",
+        )
+    })?;
+    if matches.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configured GPT partition matches multiple physical partitions",
+        ));
+    }
+    let number = partition.disk_number;
+    authorize_physical_target(&inventory.disks, number)?;
+    let mut partition_numbers = std::collections::HashSet::new();
+    for p in inventory
+        .partitions
+        .iter()
+        .filter(|p| p.disk_number == number)
+    {
+        if p.partition_number == 0 || !partition_numbers.insert(p.partition_number) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ambiguous physical disk partition inventory",
+            ));
+        }
+        if p.is_boot || p.is_system || p.has_windows_mount {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to attach a physical disk with Windows boot, system or mounted partitions",
+            ));
+        }
+    }
+    Ok(number)
+}
+
+#[cfg(windows)]
+pub(super) use windows_backend::attach_startup_physical;
+
 #[cfg(windows)]
 pub use windows_backend::execute;
 
@@ -243,6 +310,32 @@ ForEach-Object {
     is_boot=$_.IsBoot; is_system=$_.IsSystem; is_clustered=$_.IsClustered; is_offline=$_.IsOffline}
 })
 Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $rows -Compress
+"#;
+
+    // Same authoritative Windows boot/system flags as manual disk commands. Treat
+    // volume GUID aliases as identifiers, not Windows drive/directory mount paths.
+    const STARTUP_PHYSICAL_INVENTORY: &str = r#"
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$namespace='root/Microsoft/Windows/Storage'
+$disks=@(CimCmdlets\Get-CimInstance -Namespace $namespace -ClassName 'MSFT_Disk' |
+ForEach-Object {
+    [pscustomobject]@{number=$_.Number; model=$_.FriendlyName; size_bytes=$_.Size;
+    is_boot=$_.IsBoot; is_system=$_.IsSystem; is_clustered=$_.IsClustered; is_offline=$_.IsOffline}
+})
+$partitions=@(CimCmdlets\Get-CimInstance -Namespace $namespace -ClassName 'MSFT_Partition' |
+ForEach-Object {
+    $p=$_
+    $letter=[string]$p.DriveLetter
+    $paths=@($p.AccessPaths | Where-Object {
+        $_ -and $_ -notmatch '^\\\\\?\\Volume\{[0-9a-fA-F-]{36}\}\\$'
+    })
+    [pscustomobject]@{disk_number=$p.DiskNumber; partition_number=$p.PartitionNumber;
+    gpt_guid=if ($p.Guid) { [string]$p.Guid } else { $null };
+    is_boot=$p.IsBoot; is_system=$p.IsSystem;
+    has_windows_mount=($paths.Count -gt 0 -or ($letter -and $letter -ne [string][char]0))}
+})
+Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject @{disks=$disks;partitions=$partitions} -Depth 3 -Compress
 "#;
 
     const REGISTRATIONS: &str = r#"
@@ -427,6 +520,34 @@ Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $rows -Compress
         Ok(())
     }
 
+    pub(in crate::pilot) async fn attach_startup_physical(guid: &str) -> io::Result<()> {
+        let system = system_dir()?;
+        let snapshot: StartupPhysicalInventory =
+            inventory(&system, STARTUP_PHYSICAL_INVENTORY).await?;
+        let number = resolve_startup_disk(&snapshot, guid)?;
+        let args = mount_args(&MountSpec {
+            target: DiskTarget::Physical(number),
+            bare: true,
+            name: None,
+            partition: None,
+            filesystem: None,
+            options: None,
+        })?;
+        let mut cmd = system_command(&system, "wsl.exe");
+        cmd.args(&args).kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(12), cmd.output())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
+                "physical attachment timed out; WSL may still be processing it (no rollback was attempted)"))??;
+        if !output.status.success() {
+            return Err(command_error(
+                "WSL physical attach (may require an authorized Administrator session)",
+                &output,
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn execute(command: DiskCommand) -> io::Result<Value> {
         let system = system_dir()?;
         match command {
@@ -577,6 +698,89 @@ mod tests {
             assert!(!valid_options(input), "{input:?}");
         }
         assert!(valid_options("subvol=archive/@pve,compress=zstd:1"));
+    }
+
+    #[test]
+    fn startup_physical_uses_gpt_identity_not_a_configured_disk_number() {
+        let guid = "d0d0d0d0-aab1-cb12-d123-111111111111";
+        let mut physical = StartupPhysicalInventory {
+            disks: vec![disk(8, true, true, false), disk(13, false, false, false)],
+            partitions: vec![StartupPartition {
+                disk_number: 13,
+                partition_number: 3,
+                gpt_guid: Some(format!("{{{}}}", guid.to_ascii_uppercase())),
+                is_boot: false,
+                is_system: false,
+                has_windows_mount: false,
+            }],
+        };
+        assert_eq!(resolve_startup_disk(&physical, guid).unwrap(), 13);
+        assert!(resolve_startup_disk(&physical, "13").is_err());
+        assert_eq!(
+            resolve_startup_disk(&physical, "d0d0d0d0-aab1-cb12-d123-111111111112")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        physical.partitions.push(StartupPartition {
+            disk_number: 8,
+            partition_number: 3,
+            gpt_guid: Some(guid.to_owned()),
+            is_boot: true,
+            is_system: true,
+            has_windows_mount: true,
+        });
+        assert_eq!(
+            resolve_startup_disk(&physical, guid).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        physical.partitions.remove(0);
+        assert_eq!(
+            resolve_startup_disk(&physical, guid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn startup_physical_refuses_another_mounted_partition_on_the_same_disk() {
+        let guid = "d0d0d0d0-aab1-cb12-d123-111111111111";
+        let mut physical = StartupPhysicalInventory {
+            disks: vec![disk(8, true, true, false), disk(13, false, false, false)],
+            partitions: vec![
+                StartupPartition {
+                    disk_number: 13,
+                    partition_number: 3,
+                    gpt_guid: Some(guid.to_owned()),
+                    is_boot: false,
+                    is_system: false,
+                    has_windows_mount: false,
+                },
+                StartupPartition {
+                    disk_number: 13,
+                    partition_number: 2,
+                    gpt_guid: None,
+                    is_boot: false,
+                    is_system: false,
+                    has_windows_mount: true,
+                },
+            ],
+        };
+        assert_eq!(
+            resolve_startup_disk(&physical, guid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        physical.partitions[1].has_windows_mount = false;
+        physical.partitions[1].is_system = true;
+        assert_eq!(
+            resolve_startup_disk(&physical, guid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        physical.partitions[1].is_system = false;
+        physical.disks[1].is_clustered = true;
+        assert_eq!(
+            resolve_startup_disk(&physical, guid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     fn disk(number: u32, is_boot: bool, is_system: bool, is_clustered: bool) -> PhysicalDisk {

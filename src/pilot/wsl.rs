@@ -234,6 +234,27 @@ impl super::startup_mounts::Ops for StartupMounts {
         // The WSL system distribution can inspect shared mounts without
         // booting the target distribution or invoking its login hook.
         let mut cmd = command()?;
+        if mount.physical_partuuid.is_some() {
+            // The WSL system distribution uses an unprivileged default UID.
+            // Select Linux root only for this fixed, read-only block query.
+            cmd.args([
+                "--system",
+                "--user",
+                "root",
+                "--exec",
+                "lsblk",
+                "--json",
+                "--list",
+                "--paths",
+                "--output",
+                "NAME,PARTUUID,UUID,FSTYPE",
+            ]);
+            let result = checked(timed_output(cmd, 7).await?, "read physical disk identity")?;
+            return super::startup_mounts::physical_probe_result(
+                &decode_output(&result.stdout)?,
+                mount,
+            );
+        }
         cmd.args([
             "--system",
             "--exec",
@@ -311,6 +332,10 @@ impl super::startup_mounts::Ops for StartupMounts {
         )?;
         Ok(())
     }
+
+    async fn attach_physical(&self, guid: &str) -> io::Result<()> {
+        super::disk_cli::attach_startup_physical(guid).await
+    }
 }
 
 async fn ensure_startup_mounts(distro: &str) -> io::Result<()> {
@@ -326,7 +351,12 @@ async fn ensure_startup_mounts(distro: &str) -> io::Result<()> {
     if mounts.is_empty() {
         return Ok(());
     }
-    tokio::time::timeout(std::time::Duration::from_secs(16), async {
+    let seconds = if mounts.iter().any(|mount| mount.physical_partuuid.is_some()) {
+        55
+    } else {
+        16
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(seconds), async {
         let _lock = MOUNT_LOCK.lock().await;
         super::startup_mounts::ensure(&mounts, &StartupMounts).await
     })
