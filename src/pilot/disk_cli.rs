@@ -30,6 +30,11 @@ pub enum DiskCommand {
     List,
     Mount(MountSpec),
     Unmount(DiskTarget),
+    EnsurePhysical {
+        partuuid: String,
+        filesystem_uuid: String,
+        filesystem: String,
+    },
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -567,6 +572,26 @@ Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $rows -Compress
                     "kind": if spec.bare { "attached" } else { "mounted" },
                     "target": path_arg(&spec.target)?.to_string_lossy(),
                     "name": spec.name, "partition": spec.partition
+                }))
+            }
+            DiskCommand::EnsurePhysical {
+                partuuid,
+                filesystem_uuid,
+                filesystem,
+            } => {
+                // This path stays in the foreground. It does not read policy
+                // files, start a distribution or connect to the daemon.
+                super::super::wsl::ensure_explicit_physical(
+                    &partuuid,
+                    &filesystem_uuid,
+                    &filesystem,
+                )
+                .await?;
+                Ok(json!({
+                    "kind": "physical-ready",
+                    "partuuid": partuuid,
+                    "filesystem_uuid": filesystem_uuid,
+                    "filesystem": filesystem,
                 }))
             }
             DiskCommand::Unmount(target) => {

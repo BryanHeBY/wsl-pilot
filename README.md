@@ -67,9 +67,16 @@ a different filesystem. Physical device attachment is shared across WSL 2.
 Pilot does not request elevation or alter the Windows login task's least-privilege
 setting. If the disk is already attached from an authorized administrator session or
 a separately approved mount-only startup mechanism, ordinary Pilot startup can verify it.
+For a mount-only administrative setup, run
+`wsl-pilot disk ensure-physical PARTUUID UUID FSTYPE` with exact identifiers before
+requesting the normal Pilot start. It uses the same verification and bare attach with
+the caller's existing permissions. It reads no startup-mounts configuration, does not
+start a user distro or the Pilot daemon, and does not register a login task. Continue
+to the normal Pilot start only after the foreground command reports success.
 Otherwise bare attachment can succeed only if the Pilot process already has Windows
-permission to attach the disk. A denied attachment blocks startup. After the disk
-becomes available, a new explicit Pilot start immediately rechecks the policy; no timer
+permission to attach the disk. A denied attachment blocks startup unless an immediate
+recheck proves the exact disk was attached concurrently. After the disk becomes
+available, a new explicit Pilot start immediately rechecks the policy; no timer
 or approval prompt is needed for that check.
 
 Without either `vhd` or `physical_partuuid`, the entry checks an externally managed

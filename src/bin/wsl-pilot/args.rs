@@ -10,6 +10,7 @@ pub const HELP: &str = "Usage: wsl-pilot list [--json]
        wsl-pilot distro export DISTRO FILE --vhd [--json]
        wsl-pilot distro import DISTRO INSTALL-DIR FILE [--version {1|2}] [--vhd] [--json]
        wsl-pilot disk list [--json]
+       wsl-pilot disk ensure-physical PARTUUID UUID FSTYPE [--json]
        wsl-pilot disk mount {physical INDEX|vhd PATH} [--bare | --name NAME --partition N --type FS --options OPTIONS] [--json]
        wsl-pilot disk unmount {physical INDEX|vhd PATH} [--json]
        wsl-pilot daemon run
@@ -35,6 +36,11 @@ pub enum DiskArgs {
     List,
     Mount(Target, MountOptions),
     Unmount(Target),
+    EnsurePhysical {
+        partuuid: String,
+        filesystem_uuid: String,
+        filesystem: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -161,6 +167,11 @@ pub fn distro_command(words: &[&str]) -> io::Result<DistroArgs> {
 pub fn disk(words: &[&str]) -> io::Result<DiskArgs> {
     match words {
         ["list"] => Ok(DiskArgs::List),
+        ["ensure-physical", partuuid, uuid, kind] => Ok(DiskArgs::EnsurePhysical {
+            partuuid: value(partuuid, "PARTUUID")?.into(),
+            filesystem_uuid: value(uuid, "filesystem UUID")?.into(),
+            filesystem: value(kind, "filesystem type")?.into(),
+        }),
         ["unmount", kind, identifier] => Ok(DiskArgs::Unmount(target(kind, identifier)?)),
         ["mount", kind, identifier, flags @ ..] => {
             let target = target(kind, identifier)?;
@@ -309,6 +320,29 @@ mod tests {
                 }
             )
         );
+    }
+
+    #[test]
+    fn ensure_physical_is_one_exact_foreground_command() {
+        let guid = "d0d0d0d0-aab1-cb12-d123-111111111111";
+        let uuid = "01234567-89ab-cdef-1020-a0b0c0d0e0f0";
+        assert_eq!(
+            disk(&["ensure-physical", guid, uuid, "btrfs"]).unwrap(),
+            DiskArgs::EnsurePhysical {
+                partuuid: guid.into(),
+                filesystem_uuid: uuid.into(),
+                filesystem: "btrfs".into(),
+            }
+        );
+        for args in [
+            vec!["ensure-physical", guid, uuid],
+            vec!["ensure-physical", guid, uuid, "btrfs", "--name", "test"],
+            vec!["ensure-physical", "--shutdown", uuid, "btrfs"],
+            vec!["ensure-physical", guid, uuid, "--bare"],
+        ] {
+            assert!(disk(&args).is_err(), "{args:?}");
+        }
+        assert!(HELP.contains("disk ensure-physical PARTUUID UUID FSTYPE"));
     }
 
     #[test]

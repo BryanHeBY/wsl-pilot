@@ -202,6 +202,15 @@ mod windows_cli {
         let command = match args {
             DiskArgs::List => DiskCommand::List,
             DiskArgs::Unmount(disk) => DiskCommand::Unmount(target(disk)),
+            DiskArgs::EnsurePhysical {
+                partuuid,
+                filesystem_uuid,
+                filesystem,
+            } => DiskCommand::EnsurePhysical {
+                partuuid,
+                filesystem_uuid,
+                filesystem,
+            },
             DiskArgs::Mount(disk, options) => DiskCommand::Mount(MountSpec {
                 target: target(disk),
                 bare: options.bare,

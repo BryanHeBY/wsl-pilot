@@ -338,8 +338,16 @@ impl super::startup_mounts::Ops for StartupMounts {
     }
 }
 
+pub(super) async fn ensure_explicit_physical(
+    partuuid: &str,
+    uuid: &str,
+    fs: &str,
+) -> io::Result<()> {
+    let requirement = super::startup_mounts::Mount::explicit_physical(partuuid, uuid, fs)?;
+    ensure_mount_requirements(&[requirement]).await
+}
+
 async fn ensure_startup_mounts(distro: &str) -> io::Result<()> {
-    static MOUNT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let home = dirs::home_dir().ok_or_else(|| io::Error::other("missing Windows home folder"))?;
     let config = crate::profile::config_dir(&home).join("startup-mounts.toml");
     let bytes = match tokio::fs::read(config).await {
@@ -348,6 +356,11 @@ async fn ensure_startup_mounts(distro: &str) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     let mounts = super::startup_mounts::required(&decode_output(&bytes)?, distro)?;
+    ensure_mount_requirements(&mounts).await
+}
+
+async fn ensure_mount_requirements(mounts: &[super::startup_mounts::Mount]) -> io::Result<()> {
+    static MOUNT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     if mounts.is_empty() {
         return Ok(());
     }
@@ -358,7 +371,7 @@ async fn ensure_startup_mounts(distro: &str) -> io::Result<()> {
     };
     tokio::time::timeout(std::time::Duration::from_secs(seconds), async {
         let _lock = MOUNT_LOCK.lock().await;
-        super::startup_mounts::ensure(&mounts, &StartupMounts).await
+        super::startup_mounts::ensure(mounts, &StartupMounts).await
     })
     .await
     .map_err(|_| {

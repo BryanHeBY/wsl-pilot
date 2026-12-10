@@ -104,6 +104,26 @@ pub(super) fn required(text: &str, distro: &str) -> io::Result<Vec<Mount>> {
 }
 
 impl Mount {
+    // Foreground administrator helper: construct a physical-only requirement
+    // from fixed arguments, without a distribution, config file or VHD path.
+    pub(super) fn explicit_physical(partuuid: &str, uuid: &str, fs: &str) -> io::Result<Self> {
+        if !gpt_guid(partuuid) || !token(uuid) || !token(fs) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected exact GPT PARTUUID, filesystem UUID and filesystem type",
+            ));
+        }
+        Ok(Self {
+            distro: String::new(),
+            name: "startup-disk".into(),
+            uuid: uuid.into(),
+            vhd: None,
+            physical_partuuid: Some(partuuid.into()),
+            partition: None,
+            filesystem: Some(fs.into()),
+        })
+    }
+
     pub fn target(&self) -> String {
         format!("/mnt/wsl/{}", self.name)
     }
@@ -260,8 +280,18 @@ pub(super) async fn ensure(mounts: &[Mount], ops: &impl Ops) -> io::Result<()> {
                 "{description} is required but not mounted. Mount the configured filesystem before starting."
             )));
         };
-        attached
-            .map_err(|e| io::Error::new(e.kind(), format!("could not mount {description}: {e}")))?;
+        if let Err(error) = attached {
+            // A separately authorized process may have attached the exact disk
+            // while our attempt was denied or racing. Only a fresh positive
+            // GPT+filesystem proof is sufficient; do not attach again or detach.
+            if mount.physical_partuuid.is_some() && matches!(verify().await, Ok(Probe::Ready)) {
+                continue;
+            }
+            return Err(io::Error::new(
+                error.kind(),
+                format!("could not mount {description}: {error}"),
+            ));
+        }
         if verify().await? != Probe::Ready {
             return Err(io::Error::other(format!(
                 "{description} was not confirmed with the required filesystem identity after WSL reported success"
@@ -339,6 +369,24 @@ mod tests {
     }
 
     #[test]
+    fn foreground_physical_target_is_validated_without_config_or_distribution() {
+        let mount = Mount::explicit_physical(PART, FS, "btrfs").unwrap();
+        assert_eq!(mount.physical_partuuid.as_deref(), Some(PART));
+        assert_eq!(mount.filesystem.as_deref(), Some("btrfs"));
+        assert!(mount.distro.is_empty() && mount.vhd.is_none() && mount.partition.is_none());
+        for (guid, uuid, fs) in [
+            ("0", FS, "btrfs"),
+            (PART, " --shutdown", "btrfs"),
+            (PART, FS, "btrfs;touch"),
+        ] {
+            assert_eq!(
+                Mount::explicit_physical(guid, uuid, fs).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
     fn physical_probe_requires_gpt_and_filesystem_identity_without_uuid_aliases() {
         let config = required(&physical_config(), "Arch").unwrap();
         let mount = &config[0];
@@ -383,12 +431,26 @@ mod tests {
         assert_eq!(*attached.1.lock().unwrap(), ["probe", "attach", "probe"]);
         let wrong_after_attach = fake(vec![Probe::Missing, Probe::Wrong], None);
         assert!(ensure(&config, &wrong_after_attach).await.is_err());
-        let denied = fake(vec![Probe::Missing], Some(io::ErrorKind::PermissionDenied));
-        assert_eq!(
-            ensure(&config, &denied).await.unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
+        for proof in [Probe::Missing, Probe::Wrong] {
+            let denied = fake(
+                vec![Probe::Missing, proof],
+                Some(io::ErrorKind::PermissionDenied),
+            );
+            assert_eq!(
+                ensure(&config, &denied).await.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(*denied.1.lock().unwrap(), ["probe", "attach", "probe"]);
+        }
+        let prepared_concurrently = fake(
+            vec![Probe::Missing, Probe::Ready],
+            Some(io::ErrorKind::PermissionDenied),
         );
-        assert_eq!(*denied.1.lock().unwrap(), ["probe", "attach"]);
+        ensure(&config, &prepared_concurrently).await.unwrap();
+        assert_eq!(
+            *prepared_concurrently.1.lock().unwrap(),
+            ["probe", "attach", "probe"]
+        );
     }
 
     #[test]
