@@ -19,6 +19,7 @@ pub mod scheduler_task;
 pub mod popup;
 pub mod runner;
 pub mod cli;
+pub mod integration_cli;
 pub mod launcher;
 pub mod lifecycle;
 pub mod mount_disk;

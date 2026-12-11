@@ -147,7 +147,7 @@ pub fn save(path: &Path, config: &ShortcutConfigFile) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {}", e))?;
     }
     let content = compose(config);
-    fs::write(path, content).map_err(|e| format!("failed to write file: {}", e))?;
+    crate::config::persist::write_atomic(path, &content).map_err(|e| format!("failed to write file: {}", e))?;
     let toggle = usize::from(
         config
             .global

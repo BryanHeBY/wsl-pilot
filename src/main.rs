@@ -24,7 +24,7 @@ pub use app::state::AppState;
 pub use app::runner::*;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
     
@@ -33,12 +33,13 @@ async fn main() {
 
     #[cfg(windows)]
     match args.get(1).map(String::as_str) {
+        Some("/pilot-integration") => return app::integration_cli::run(&args[2..]).await,
         Some(wsl_pilot::pilot::client::BACKGROUND_ARGUMENT) => {
             if let Err(error) = wsl_pilot::pilot::daemon::run().await {
                 eprintln!("WSL Pilot background: {error}");
                 std::process::exit(1);
             }
-            return;
+            return std::process::ExitCode::SUCCESS;
         }
         Some(wsl_pilot::pilot::login_task::DAEMON_ARGUMENT) => {
             let login = tokio::spawn(wsl_pilot::pilot::client::notify_logon(false));
@@ -54,14 +55,14 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
-            return;
+            return std::process::ExitCode::SUCCESS;
         }
         _ => {}
     }
 
     // 1. Handle immediate CLI commands (version/help) before any complex initialization
     if let Some(_) = app::cli::handle_immediate_commands(&args) {
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
 
     #[cfg(all(debug_assertions, windows))]
@@ -88,6 +89,7 @@ async fn main() {
         .expect("Failed to spawn main thread");
     
     let _ = result.join();
+    std::process::ExitCode::SUCCESS
 }
 
 async fn async_main(args: Vec<String>) {

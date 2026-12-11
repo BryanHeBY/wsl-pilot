@@ -48,7 +48,7 @@ mod windows_cli {
         let words: Vec<_> = args.iter().map(String::as_str).collect();
         let (words, json) = cli_args::output_format(&words)?;
         let (operation, distro) = match words {
-            [] | ["--help" | "-h"] => {
+            [] | ["--help" | "-h"] | ["distro" | "disk", "--help" | "-h"] => {
                 println!("{HELP}");
                 return Ok(());
             }
@@ -79,6 +79,12 @@ mod windows_cli {
             }
             ["disk", disk_args @ ..] => {
                 return disk_command(cli_args::disk(disk_args)?, json).await;
+            }
+            [
+                "network" | "usb" | "scheduler" | "update" | "shortcut" | "settings",
+                ..,
+            ] => {
+                return integration_command(words, json).await;
             }
             ["daemon", "run"] => return daemon::run().await,
             ["daemon", "login-task", action] | ["autostart", action] => {
@@ -169,6 +175,28 @@ mod windows_cli {
             serde_json::to_string_pretty(value)
         };
         println!("{}", output.map_err(io::Error::other)?);
+        Ok(())
+    }
+
+    async fn integration_command(words: &[&str], json: bool) -> io::Result<()> {
+        use std::{os::windows::process::CommandExt, process::Stdio};
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let executable = login_task::gui_executable(&std::env::current_exe()?);
+        let mut helper = std::process::Command::new(executable);
+        helper
+            .arg("/pilot-integration")
+            .args(words)
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0);
+        if json {
+            helper.arg("--json");
+        }
+        let status = tokio::process::Command::from(helper).status().await?;
+        if !status.success() {
+            // The helper already reported the error in the requested format.
+            std::process::exit(status.code().unwrap_or(1));
+        }
         Ok(())
     }
 

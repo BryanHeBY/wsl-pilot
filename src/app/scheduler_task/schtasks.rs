@@ -361,11 +361,11 @@ fn vbs_launcher_dir() -> Result<std::path::PathBuf, String> {
 // Create a VBS launcher that runs the given command_line silently (no window at all).
 // `wscript.exe` is a GUI-subsystem process so it doesn't allocate a console,
 // and `WScript.Shell.Run` with window style 0 runs the command completely hidden.
-// The VBS filename is hashed from `task_id` so it stays stable across edits.
+// The command hash lets an edit stage a new launcher while the old task remains valid.
 fn ensure_vbs_launcher(task_id: &str, command_line: &str) -> Result<String, String> {
     let dir = vbs_launcher_dir()?;
     let hash = md5_hex(task_id.as_bytes());
-    let vbs_path = dir.join(format!("launcher-{}.vbs", hash));
+    let vbs_path = dir.join(format!("launcher-{}-{}.vbs", hash, md5_hex(command_line.as_bytes())));
     let vbs_path_str = vbs_path.to_string_lossy().to_string();
 
     let cmd_escaped = command_line.replace('"', "\"\"");
@@ -373,7 +373,7 @@ fn ensure_vbs_launcher(task_id: &str, command_line: &str) -> Result<String, Stri
         "Set shell = CreateObject(\"WScript.Shell\")\nshell.Run \"{}\", 0, True\n",
         cmd_escaped
     );
-    std::fs::write(&vbs_path, vbs_content)
+    crate::config::persist::write_atomic(&vbs_path, &vbs_content)
         .map_err(|e| format!("Failed to write VBS launcher: {}", e))?;
 
     Ok(vbs_path_str)
@@ -396,36 +396,57 @@ fn extract_script_path_from_vbs(vbs_path: &str) -> Option<String> {
     Some(after_first[..second].to_string())
 }
 
-// Remove the VBS launcher file associated with a task_id (if it exists).
+fn lock_task_mutations() -> Result<std::fs::File, String> {
+    crate::config::persist::lock_config(&vbs_launcher_dir()?.join("scheduler"))
+        .map_err(|error| error.to_string())
+}
+
 pub fn cleanup_vbs_launcher(task_id: &str) {
-    if let Ok(dir) = vbs_launcher_dir() {
-        let hash = md5_hex(task_id.as_bytes());
-        let vbs_path = dir.join(format!("launcher-{}.vbs", hash));
-        if vbs_path.exists() {
-            let _ = std::fs::remove_file(&vbs_path);
+    let Ok(_lock) = lock_task_mutations() else { return };
+    if query_tasks().is_ok_and(|tasks| !tasks.iter().any(|task| task.task_id.eq_ignore_ascii_case(task_id))) {
+        cleanup_vbs_launchers_except(task_id, None);
+    }
+}
+
+fn cleanup_vbs_launchers_except(task_id: &str, keep: Option<&std::path::Path>) {
+    let Ok(directory) = vbs_launcher_dir() else { return };
+    let Ok(entries) = std::fs::read_dir(directory) else { return };
+    let prefix = format!("launcher-{}", md5_hex(task_id.as_bytes()));
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(suffix) = name.strip_prefix(&prefix) else { continue };
+        let belongs_to_task = suffix == ".vbs"
+            || suffix.strip_prefix('-').and_then(|value| value.strip_suffix(".vbs"))
+                .is_some_and(|value| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        if belongs_to_task && keep != Some(entry.path().as_path()) {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
 // Create (or update) a scheduled task
 // - requires_elevation: whether elevated execution is needed
-// - old_task_id: if editing, the old task ID to delete before creating (batched into same UAC prompt)
+// - old_task_id: if renaming, the old task ID to delete after the replacement is registered
 pub fn create_task(params: &CreateTaskParams, requires_elevation: bool, old_task_id: Option<&str>) -> Result<(), String> {
     let parsed = parse_cron(&params.cron_expr)?;
     let schtasks = &parsed.schtasks;
+    let _lock = lock_task_mutations()?;
 
     let task_name = format!("{}{}", TASK_PREFIX, params.display_name);
+    let old_task_id = old_task_id.filter(|id| !id.eq_ignore_ascii_case(&params.display_name));
     let old_full_name = old_task_id.map(|id| format!("{}{}", TASK_PREFIX, id));
 
     let lower_cmd = params.command.to_lowercase();
-    let (_is_vbs_wrapped, tr) = if lower_cmd.ends_with(".ps1") {
+    let (launcher, tr) = if lower_cmd.ends_with(".ps1") {
         let cmd_line = if params.arguments.is_empty() {
             format!("powershell.exe -ExecutionPolicy Bypass -File \"{}\"", params.command)
         } else {
             format!("powershell.exe -ExecutionPolicy Bypass -File \"{}\" {}", params.command, params.arguments)
         };
         let vbs = ensure_vbs_launcher(&params.display_name, &cmd_line)?;
-        (true, format!("wscript.exe \"{}\"", vbs))
+        let action = format!("wscript.exe \"{}\"", vbs);
+        (Some(vbs), action)
     } else if lower_cmd.ends_with(".py") {
         let cmd_line = if params.arguments.is_empty() {
             format!("python.exe \"{}\"", params.command)
@@ -433,7 +454,8 @@ pub fn create_task(params: &CreateTaskParams, requires_elevation: bool, old_task
             format!("python.exe \"{}\" {}", params.command, params.arguments)
         };
         let vbs = ensure_vbs_launcher(&params.display_name, &cmd_line)?;
-        (true, format!("wscript.exe \"{}\"", vbs))
+        let action = format!("wscript.exe \"{}\"", vbs);
+        (Some(vbs), action)
     } else if lower_cmd.ends_with(".bat") || lower_cmd.ends_with(".cmd") {
         let cmd_line = if params.arguments.is_empty() {
             format!("cmd.exe /c \"{}\"", params.command)
@@ -441,11 +463,19 @@ pub fn create_task(params: &CreateTaskParams, requires_elevation: bool, old_task
             format!("cmd.exe /c \"{}\" {}", params.command, params.arguments)
         };
         let vbs = ensure_vbs_launcher(&params.display_name, &cmd_line)?;
-        (true, format!("wscript.exe \"{}\"", vbs))
-    } else if params.arguments.is_empty() {
-        (false, params.command.clone())
+        let action = format!("wscript.exe \"{}\"", vbs);
+        (Some(vbs), action)
     } else {
-        (false, format!("{} {}", params.command, params.arguments))
+        let executable = if params.command.contains(char::is_whitespace) {
+            format!("\"{}\"", params.command.trim_matches('"'))
+        } else {
+            params.command.clone()
+        };
+        if params.arguments.is_empty() {
+            (None, executable)
+        } else {
+            (None, format!("{} {}", executable, params.arguments))
+        }
     };
 
     let mut args = vec![
@@ -481,15 +511,9 @@ pub fn create_task(params: &CreateTaskParams, requires_elevation: bool, old_task
     }
 
     if requires_elevation {
-        let mut commands: Vec<String> = Vec::new();
-
-        // Edit mode: delete old task in the same elevated batch
-        if let Some(ref old_name) = old_full_name {
-            commands.push(format!("schtasks /Delete /TN \"{}\" /F", old_name));
-        }
-
         // Build command - need to properly quote /TR value for cmd.exe
         let mut shell_args = args.clone();
+        shell_args[2] = format!("\"{}\"", task_name);
         // Find /TR in args and escape its value for cmd.exe
         for i in 0..shell_args.len() {
             if shell_args[i] == "/TR" {
@@ -502,12 +526,15 @@ pub fn create_task(params: &CreateTaskParams, requires_elevation: bool, old_task
                 break;
             }
         }
-        commands.push(format!("schtasks {}", shell_args.join(" ")));
-
-        // Set description (cron expression stored in Description field)
-        commands.push(build_description_command(&task_name, &params.cron_expr));
-
-        crate::utils::system::run_invisible_elevated_commands(commands)
+        let mut command = format!(
+            "schtasks {} && {}",
+            shell_args.join(" "),
+            build_description_command(&task_name, &params.cron_expr)
+        );
+        if let Some(ref old_name) = old_full_name {
+            command.push_str(&format!(" && schtasks /Delete /TN \"{}\" /F", old_name));
+        }
+        crate::utils::system::run_invisible_elevated_command(&command)
             .map_err(|e| format!("schtasks elevated create failed: {}", e))?;
     } else {
         let output = Command::new("schtasks")
@@ -523,14 +550,29 @@ pub fn create_task(params: &CreateTaskParams, requires_elevation: bool, old_task
 
         // Non-elevated: write cron expression to task description separately
         set_task_description(&task_name, &params.cron_expr);
+        if let Some(old_id) = old_task_id {
+            delete_task_inner(old_id, false)?;
+        }
     }
 
+    cleanup_vbs_launchers_except(
+        &params.display_name,
+        launcher.as_deref().map(std::path::Path::new),
+    );
+    if let Some(old_id) = old_task_id {
+        cleanup_vbs_launchers_except(old_id, None);
+    }
     Ok(())
 }
 
 // Delete a scheduled task
 // - needs_elevation: whether elevated execution is needed (determined by handler layer based on shield logic)
 pub fn delete_task(task_id: &str, needs_elevation: bool) -> Result<(), String> {
+    let _lock = lock_task_mutations()?;
+    delete_task_inner(task_id, needs_elevation)
+}
+
+fn delete_task_inner(task_id: &str, needs_elevation: bool) -> Result<(), String> {
     let task_name = format!("{}{}", TASK_PREFIX, task_id);
 
     if !needs_elevation {
@@ -551,7 +593,7 @@ pub fn delete_task(task_id: &str, needs_elevation: bool) -> Result<(), String> {
     }
 
     // Clean up the VBS launcher file if it exists
-    cleanup_vbs_launcher(task_id);
+    cleanup_vbs_launchers_except(task_id, None);
 
     Ok(())
 }

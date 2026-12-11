@@ -83,7 +83,6 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
                 return;
             }
 
-            let mut net_config = current_config;
             let rule = network::models::PortProxyRule {
                 id: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0).to_string(),
                 distro_name: distro.to_string(),
@@ -100,8 +99,16 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
                 let log_tport = rule.target_port;
                 let log_fw = rule.enable_firewall;
                 
-                net_config.port_proxies.push(rule);
-                if let Err(e) = state.config_manager.update_network_config(net_config) {
+                let save = state.config_manager.edit_network_config(|config| {
+                    if config.port_proxies.iter().any(|existing| {
+                        existing.listen_address == rule.listen_address && existing.listen_port == rule.listen_port
+                    }) {
+                        return Err(crate::i18n::t("network.error_duplicate").into());
+                    }
+                    config.port_proxies.push(rule);
+                    Ok(())
+                });
+                if let Err(e) = save {
                     tracing::error!("Failed to save network configuration: {}", e);
                     let err_msg = crate::i18n::tr("network.save_config_failed", &[e.to_string()]);
                     let ah_err = ah.clone();
@@ -216,15 +223,16 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
         let as_ptr = as_del.clone();
         tokio::spawn(async move {
             let state = as_ptr.lock().await;
-            let mut net_config = state.config_manager.get_network_config();
-            
-            // Physical deletion from Windows with UAC
-            if let Some(rule) = net_config.port_proxies.iter().find(|r| r.id == id.as_str()) {
-                let _ = network::port_proxy::delete_port_proxy_and_firewall_elevated(&rule.listen_address, rule.listen_port, &rule.distro_name);
-            }
-
-            net_config.port_proxies.retain(|r| r.id != id.as_str());
-            if let Err(e) = state.config_manager.update_network_config(net_config) {
+            let remove = state.config_manager.edit_network_config(|config| {
+                if let Some(rule) = config.port_proxies.iter().find(|r| r.id == id.as_str()) {
+                    let _ = network::port_proxy::delete_port_proxy_and_firewall_elevated(
+                        &rule.listen_address, rule.listen_port, &rule.distro_name,
+                    );
+                }
+                config.port_proxies.retain(|rule| rule.id != id.as_str());
+                Ok(())
+            });
+            if let Err(e) = remove {
                 tracing::error!("Failed to save network configuration: {}", e);
             } else {
                 tracing::info!("Deleted rule {} from config and system", id);

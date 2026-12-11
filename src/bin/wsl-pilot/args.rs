@@ -25,6 +25,16 @@ pub const HELP: &str = "Usage: wsl-pilot list [--json]
        wsl-pilot disk ensure-physical PARTUUID UUID FSTYPE [--json]
        wsl-pilot disk mount {physical INDEX|vhd PATH} [--bare | --name NAME --partition N --type FS --options OPTIONS] [--json]
        wsl-pilot disk unmount {physical INDEX|vhd PATH} [--json]
+       wsl-pilot network interfaces [--json]
+       wsl-pilot network ports {list|add ID DISTRO LISTEN-ADDRESS LISTEN-PORT TARGET-PORT [--firewall]|apply ID CONNECT-IPV4|remove ID} [--json]
+       wsl-pilot network proxy {show|set HOST PORT [--no-proxy LIST]|clear} [--json]
+       wsl-pilot usb {list|bind BUS [--force]|unbind BUS|attach BUS DISTRO|detach BUS} [--json]
+       wsl-pilot usb config {list|set VID:PID BUS DISTRO {boot-attach|auto-attach|force-bind} {true|false}} [--json]
+       wsl-pilot scheduler {list|validate CRON|enable ID|disable ID|run ID|delete ID} [--json]
+       wsl-pilot scheduler {create ID CRON COMMAND [ARGUMENTS]|update OLD-ID ID CRON COMMAND [ARGUMENTS]} [--json]
+       wsl-pilot update {check|download} [stable|beta] [--json]
+       wsl-pilot shortcut {list|set TARGET CHORD|clear TARGET} [--json]
+       wsl-pilot settings {show|set KEY VALUE} [--json]
        wsl-pilot shutdown --yes [--json]
        wsl-pilot daemon run
        wsl-pilot daemon login-task {status|enable|disable}";
@@ -349,62 +359,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_distro_management_without_implicit_destructive_operations() {
-        assert_eq!(
-            distro_command(&["install", "Debian"]).unwrap(),
-            DistroArgs::Install {
-                name: "Debian".into()
-            }
-        );
-        assert_eq!(
-            distro_command(&[
-                "clone",
-                "School Arch",
-                "Lab Arch",
-                r"D:\WSL Profiles\Lab Arch"
-            ])
-            .unwrap(),
-            DistroArgs::Clone {
-                source: "School Arch".into(),
-                name: "Lab Arch".into(),
-                install: r"D:\WSL Profiles\Lab Arch".into()
-            },
-        );
-        assert_eq!(
-            distro_command(&[
-                "config",
-                "School Arch",
-                "set",
-                r"D:\New Config\wsl.conf",
-                "--start"
-            ])
-            .unwrap(),
-            DistroArgs::ConfigSet {
-                name: "School Arch".into(),
-                file: r"D:\New Config\wsl.conf".into()
-            },
-        );
-        assert_eq!(
-            distro_command(&["unregister", "School Arch", "--yes"]).unwrap(),
-            DistroArgs::Unregister {
-                name: "School Arch".into()
-            },
-        );
-        for flags in [
-            &["install", "Debian", "--launch"][..],
-            &["clone", "Source", "Destination"],
-            &["move", "Arch", "--shutdown"],
-            &["unregister", "School Arch"],
-            &["unregister", "--all", "--yes"],
-            &["config", "Arch", "show"],
-            &["config", "Arch", "set", "wsl.conf"],
-            &["settings", "Arch", "set", "--reset"],
-        ] {
-            assert!(distro_command(flags).is_err(), "{flags:?}");
-        }
-    }
-
-    #[test]
     fn parses_startup_disk_rules_without_mount_or_global_detach_options() {
         assert_eq!(
             disk(&["discover-physical", "0"]).unwrap(),
@@ -459,6 +413,62 @@ mod tests {
             &["remove", "--all"],
         ] {
             assert!(disk(flags).is_err(), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn parses_distro_management_without_implicit_destructive_operations() {
+        assert_eq!(
+            distro_command(&["install", "Debian"]).unwrap(),
+            DistroArgs::Install {
+                name: "Debian".into()
+            }
+        );
+        assert_eq!(
+            distro_command(&[
+                "clone",
+                "School Arch",
+                "Lab Arch",
+                r"D:\WSL Profiles\Lab Arch"
+            ])
+            .unwrap(),
+            DistroArgs::Clone {
+                source: "School Arch".into(),
+                name: "Lab Arch".into(),
+                install: r"D:\WSL Profiles\Lab Arch".into()
+            },
+        );
+        assert_eq!(
+            distro_command(&[
+                "config",
+                "School Arch",
+                "set",
+                r"D:\New Config\wsl.conf",
+                "--start"
+            ])
+            .unwrap(),
+            DistroArgs::ConfigSet {
+                name: "School Arch".into(),
+                file: r"D:\New Config\wsl.conf".into()
+            },
+        );
+        assert_eq!(
+            distro_command(&["unregister", "School Arch", "--yes"]).unwrap(),
+            DistroArgs::Unregister {
+                name: "School Arch".into()
+            },
+        );
+        for flags in [
+            &["install", "Debian", "--launch"][..],
+            &["clone", "Source", "Destination"],
+            &["move", "Arch", "--shutdown"],
+            &["unregister", "School Arch"],
+            &["unregister", "--all", "--yes"],
+            &["config", "Arch", "show"],
+            &["config", "Arch", "set", "wsl.conf"],
+            &["settings", "Arch", "set", "--reset"],
+        ] {
+            assert!(distro_command(flags).is_err(), "{flags:?}");
         }
     }
 

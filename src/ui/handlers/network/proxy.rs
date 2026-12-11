@@ -102,17 +102,24 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
         tokio::spawn(async move {
             tracing::info!("Updating HTTP proxy settings: enabled={}, host={}, port={}", enabled, host, port);
             let state = as_ptr.lock().await;
-            let mut net_config = state.config_manager.get_network_config().clone();
-            net_config.proxy.is_enabled = enabled;
-            net_config.proxy.host = host.clone();
-            net_config.proxy.port = port.clone();
-            net_config.proxy.auth_enabled = auth;
-            net_config.proxy.username = user.clone();
-            net_config.proxy.password = pass.clone();
-            net_config.proxy.no_proxy = no_proxy.clone();
-            
-            let _ = state.config_manager.update_network_config(net_config);
-            
+            let result = state.config_manager.edit_network_config(|config| {
+                config.proxy = network::models::HttpProxyConfig {
+                    is_enabled: enabled,
+                    host,
+                    port,
+                    auth_enabled: auth,
+                    username: user,
+                    password: pass,
+                    no_proxy,
+                };
+                Ok(())
+            });
+            if let Err(error) = result {
+                tracing::error!("Failed to save HTTP proxy settings: {}", error);
+                super::utils::show_toast(ah, crate::i18n::tr("network.save_config_failed", &[error.to_string()]));
+                return;
+            }
+
             let ah_status = ah.clone();
             let ah_timer = ah.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -162,9 +169,10 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
             
             {
                 let state = as_ptr.lock().await;
-                let mut net_config = state.config_manager.get_network_config().clone();
-                net_config.proxy = proxy_config.clone();
-                let _ = state.config_manager.update_network_config(net_config);
+                let _ = state.config_manager.edit_network_config(|config| {
+                    config.proxy = proxy_config.clone();
+                    Ok(())
+                });
             }
             
             let mut proxy_str = format!("http://{}:{}", proxy_config.host, proxy_config.port);

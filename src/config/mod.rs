@@ -3,10 +3,11 @@
 
 use std::fs;
 use std::path::PathBuf;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tracing::{info, error, debug};
 
-mod migration;
+pub(crate) mod migration;
+pub(crate) mod persist;
 pub mod instances;
 pub mod models;
 pub mod debug;
@@ -15,6 +16,29 @@ pub use wsl_pilot::config_text as text;
 
 pub use models::*;
 pub use debug::DebugConfig;
+
+type ConfigError = Box<dyn std::error::Error + Send + Sync>;
+
+// GUI forms can hold a snapshot captured before the CLI edited the same file.
+fn merge_changed<T: Serialize + DeserializeOwned>(
+    latest: &mut T,
+    previous: &T,
+    requested: T,
+) -> Result<(), ConfigError> {
+    use serde_json::{Map, Value};
+
+    let mut latest_fields = serde_json::to_value(&*latest)?;
+    let previous = serde_json::to_value(previous)?;
+    let requested: Map<String, Value> = serde_json::from_value(serde_json::to_value(requested)?)?;
+    let fields = latest_fields.as_object_mut().ok_or("invalid settings schema")?;
+    for (key, value) in requested {
+        if previous.get(&key) != Some(&value) {
+            fields.insert(key, value);
+        }
+    }
+    *latest = serde_json::from_value(latest_fields)?;
+    Ok(())
+}
 
 // Configuration manager, responsible for loading, saving, and managing application configuration
 #[derive(Clone)]
@@ -173,12 +197,39 @@ impl ConfigManager {
         Ok(config)
     }
 
-    // Save configuration file
-    fn save_config(path: &PathBuf, config: &mut Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Update modify-time each time saving
+    fn save_config(path: &std::path::Path, config: &mut Config) -> Result<(), ConfigError> {
+        let _lock = persist::lock_config(path)?;
+        if let Ok(content) = text::read_text_only(path)
+            && let Ok(mut latest) = toml::from_str::<Config>(&content)
+        {
+            Self::migrate_config(&mut latest);
+            config.settings = latest.settings;
+            config.tray = latest.tray;
+            config.sidebar = latest.sidebar;
+        }
+        Self::write_config(path, config)
+    }
+
+    fn write_config(path: &std::path::Path, config: &mut Config) -> Result<(), ConfigError> {
         config.settings.modify_time = chrono::Utc::now().timestamp_millis().to_string();
-        let toml_string = toml::to_string_pretty(config)?;
-        fs::write(path, toml_string)?;
+        persist::write_atomic(path, &toml::to_string_pretty(config)?)?;
+        Ok(())
+    }
+
+    fn edit_config(
+        &mut self,
+        edit: impl FnOnce(&mut Config, &Config) -> Result<(), ConfigError>,
+    ) -> Result<(), ConfigError> {
+        let _lock = persist::lock_config(&self.config_path)?;
+        let mut latest = match text::read_text_only(&self.config_path) {
+            Ok(content) => toml::from_str(&content)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.config.clone(),
+            Err(error) => return Err(error.into()),
+        };
+        Self::migrate_config(&mut latest);
+        edit(&mut latest, &self.config)?;
+        Self::write_config(&self.config_path, &mut latest)?;
+        self.config = latest;
         Ok(())
     }
 
@@ -199,10 +250,9 @@ impl ConfigManager {
         let _ = fs::create_dir_all(&settings.logs_location);
         let _ = fs::create_dir_all(&settings.temp_location);
 
-        self.config.settings = settings;
-        self.config.application.setting_version = SETTINGS_VERSION as u8;
-        
-        Self::save_config(&self.config_path, &mut self.config)?;
+        self.edit_config(|latest, previous| {
+            merge_changed(&mut latest.settings, &previous.settings, settings)
+        })?;
         info!("Configuration saved successfully");
         Ok(())
     }
@@ -219,73 +269,73 @@ impl ConfigManager {
 
     // Update tray settings and save
     pub fn update_tray_settings(&mut self, tray: TraySettings) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.config.tray = tray;
-        Self::save_config(&self.config_path, &mut self.config)?;
+        self.edit_config(|latest, previous| merge_changed(&mut latest.tray, &previous.tray, tray))?;
         info!("Tray configuration saved successfully");
         Ok(())
     }
 
     // Update sidebar settings and save
     pub fn update_sidebar_settings(&mut self, sidebar: SidebarConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.config.sidebar = sidebar;
-        Self::save_config(&self.config_path, &mut self.config)?;
+        self.edit_config(|latest, previous| {
+            merge_changed(&mut latest.sidebar, &previous.sidebar, sidebar)
+        })?;
         info!("Sidebar configuration saved successfully");
         Ok(())
     }
 
     // Update popup detection timestamp
     pub fn update_check_time(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.config.settings.check_time = chrono::Utc::now().timestamp_millis().to_string();
-        Self::save_config(&self.config_path, &mut self.config)?;
+        self.edit_config(|latest, _| {
+            latest.settings.check_time = chrono::Utc::now().timestamp_millis().to_string();
+            Ok(())
+        })?;
         info!("Updated check-time to: {}", self.config.settings.check_time);
         Ok(())
     }
 
     // --- Network Config Management ---
     
-    fn load_network_config() -> NetworkConfig {
-        let path = Self::get_network_config_path();
-        if path.exists() {
-            if let Ok(content) = text::read_text(&path) {
-                match toml::from_str::<NetworkConfig>(&content) {
-                    Ok(mut config) => {
-                        // v1 -> v2: add [[port-proxies]].notes (default empty)
-                        if config.common.setting_version < NETWORK_VERSION {
-                            info!("Upgrading network config to v{}: adding port-proxies notes (default empty)", NETWORK_VERSION);
-                            config.common.setting_version = NETWORK_VERSION;
-                            if let Err(e) = Self::save_network_config(&config) {
-                                error!("Failed to save upgraded network config: {}", e);
-                            }
-                        }
-                        return config;
-                    }
-                    Err(e) => {
-                        error!("Failed to parse network.toml, falling back to default: {}", e);
-                    }
-                }
+    fn read_network_config(path: &std::path::Path) -> Result<NetworkConfig, ConfigError> {
+        match text::read_text_only(path) {
+            Ok(content) => toml::from_str(&content).map_err(|_| {
+                format!("Invalid Pilot configuration in {}", path.display()).into()
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(NetworkConfig::default())
             }
+            Err(error) => Err(error.into()),
         }
-        NetworkConfig::default()
-    }
-
-    fn save_network_config(network: &NetworkConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let path = Self::get_network_config_path();
-        let toml_string = toml::to_string_pretty(network)?;
-        fs::write(path, toml_string)?;
-        Ok(())
     }
 
     pub fn get_network_config(&self) -> NetworkConfig {
-        Self::load_network_config()
+        let path = Self::get_network_config_path();
+        match Self::read_network_config(&path) {
+            Ok(config) => config,
+            Err(error) => {
+                error!("Failed to load network.toml: {}", error);
+                NetworkConfig::default()
+            }
+        }
     }
 
-    pub fn update_network_config(&self, mut network: NetworkConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        network.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
-        network.common.setting_version = NETWORK_VERSION;
-        let rule_count = network.port_proxies.len();
-        Self::save_network_config(&network)?;
-        info!("Network configuration ({} rules) saved successfully to network.toml", rule_count);
-        Ok(())
+    pub fn edit_network_config<T>(
+        &self,
+        edit: impl FnOnce(&mut NetworkConfig) -> Result<T, ConfigError>,
+    ) -> Result<T, ConfigError> {
+        Self::edit_network_at(&Self::get_network_config_path(), edit)
+    }
+
+    pub(crate) fn edit_network_at<T>(
+        path: &std::path::Path,
+        edit: impl FnOnce(&mut NetworkConfig) -> Result<T, ConfigError>,
+    ) -> Result<T, ConfigError> {
+        let _lock = persist::lock_config(path)?;
+        let mut config = Self::read_network_config(path)?;
+        let result = edit(&mut config)?;
+        config.common.setting_version = NETWORK_VERSION;
+        config.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
+        persist::write_atomic(path, &toml::to_string_pretty(&config)?)?;
+        Ok(result)
     }
 
     // --- Instances Config Management ---
@@ -369,97 +419,82 @@ impl ConfigManager {
         UsbConfigFile::default()
     }
 
-    fn save_usb_config(config: &UsbConfigFile) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    fn save_usb_config(config: &UsbConfigFile) -> Result<(), ConfigError> {
         let path = Self::get_usb_config_path();
-        let toml_string = toml::to_string_pretty(config)?;
-        // Ensure parent directory exists
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, toml_string)?;
+        let _lock = persist::lock_config(&path)?;
+        persist::write_atomic(&path, &toml::to_string_pretty(config)?)?;
         Ok(())
+    }
+
+    pub(crate) fn edit_usb_at<T>(
+        path: &std::path::Path,
+        edit: impl FnOnce(&mut UsbConfigFile) -> T,
+    ) -> Result<T, ConfigError> {
+        let _lock = persist::lock_config(path)?;
+        let mut config = match text::read_text_only(path) {
+            Ok(content) => toml::from_str(&content)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => UsbConfigFile::default(),
+            Err(error) => return Err(error.into()),
+        };
+        let result = edit(&mut config);
+        config.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
+        persist::write_atomic(path, &toml::to_string_pretty(&config)?)?;
+        Ok(result)
     }
 
     pub fn get_usb_config(&self) -> UsbConfigFile {
         Self::load_usb_config()
     }
 
-    // Toggle `boot-attach` for a device identified by bus_id.
-    // If the device doesn't exist in config, create a new entry.
-    pub fn toggle_usb_boot_attach(&mut self, bus_id: &str, vid_pid: &str, distro: &str) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let mut config = Self::load_usb_config();
-        let entry = config.usb.entry(vid_pid.to_string()).or_insert(UsbDeviceConfig {
-            boot_attach: false,
-            auto_attach: false,
-            force_bind: false,
-            bus_id: bus_id.to_string(),
-            vid_pid: vid_pid.to_string(),
-            distribution: distro.to_string(),
-        });
-        entry.bus_id = bus_id.to_string();
-        entry.distribution = distro.to_string();
-        entry.boot_attach = !entry.boot_attach;
-        let new_state = entry.boot_attach;
-        config.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
-        Self::save_usb_config(&config)?;
-        Ok(new_state)
+    fn edit_usb_device(
+        vid_pid: &str,
+        edit: impl FnOnce(&mut UsbDeviceConfig) -> bool,
+    ) -> Result<bool, ConfigError> {
+        Self::edit_usb_at(&Self::get_usb_config_path(), |config| {
+            let entry = config.usb.entry(vid_pid.to_owned()).or_insert_with(|| UsbDeviceConfig {
+                boot_attach: false,
+                auto_attach: false,
+                force_bind: false,
+                bus_id: String::new(),
+                vid_pid: vid_pid.to_owned(),
+                distribution: String::new(),
+            });
+            edit(entry)
+        })
     }
 
-    // Set boot-attach for a device identified by vid_pid.
-    pub fn set_usb_boot_attach(&mut self, vid_pid: &str, bus_id: &str, enabled: bool) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let mut config = Self::load_usb_config();
-        let entry = config.usb.entry(vid_pid.to_string()).or_insert(UsbDeviceConfig {
-            boot_attach: false,
-            auto_attach: false,
-            force_bind: false,
-            bus_id: bus_id.to_string(),
-            vid_pid: vid_pid.to_string(),
-            distribution: String::new(),
-        });
-        entry.boot_attach = enabled;
-        // Update bus_id if provided (non-empty), to keep config in sync with device listing
-        if !bus_id.is_empty() {
-            entry.bus_id = bus_id.to_string();
-        }
-        entry.vid_pid = vid_pid.to_string();
-        config.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
-        Self::save_usb_config(&config)?;
-        Ok(enabled)
+    pub fn toggle_usb_boot_attach(&mut self, bus_id: &str, vid_pid: &str, distro: &str) -> Result<bool, ConfigError> {
+        Self::edit_usb_device(vid_pid, |entry| {
+            entry.bus_id = bus_id.to_owned();
+            entry.distribution = distro.to_owned();
+            entry.boot_attach = !entry.boot_attach;
+            entry.boot_attach
+        })
     }
 
-    // Set auto-attach for a device identified by vid_pid.
-    pub fn set_usb_auto_attach(&mut self, vid_pid: &str, enabled: bool) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let mut config = Self::load_usb_config();
-        let entry = config.usb.entry(vid_pid.to_string()).or_insert(UsbDeviceConfig {
-            boot_attach: false,
-            auto_attach: false,
-            force_bind: false,
-            bus_id: String::new(),
-            vid_pid: vid_pid.to_string(),
-            distribution: String::new(),
-        });
-        entry.auto_attach = enabled;
-        config.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
-        Self::save_usb_config(&config)?;
-        Ok(enabled)
+    pub fn set_usb_boot_attach(&mut self, vid_pid: &str, bus_id: &str, enabled: bool) -> Result<bool, ConfigError> {
+        Self::edit_usb_device(vid_pid, |entry| {
+            if !bus_id.is_empty() {
+                entry.bus_id = bus_id.to_owned();
+            }
+            entry.vid_pid = vid_pid.to_owned();
+            entry.boot_attach = enabled;
+            enabled
+        })
     }
 
-    // Toggle force-bind for a device identified by vid_pid.
-    pub fn toggle_force_bind(&mut self, vid_pid: &str) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let mut config = Self::load_usb_config();
-        let entry = config.usb.entry(vid_pid.to_string()).or_insert(UsbDeviceConfig {
-            boot_attach: false,
-            auto_attach: false,
-            force_bind: false,
-            bus_id: String::new(),
-            vid_pid: vid_pid.to_string(),
-            distribution: String::new(),
-        });
-        entry.force_bind = !entry.force_bind;
-        let new_state = entry.force_bind;
-        config.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
-        Self::save_usb_config(&config)?;
-        Ok(new_state)
+    pub fn set_usb_auto_attach(&mut self, vid_pid: &str, enabled: bool) -> Result<bool, ConfigError> {
+        Self::edit_usb_device(vid_pid, |entry| {
+            entry.auto_attach = enabled;
+            enabled
+        })
+    }
+
+    pub fn toggle_force_bind(&mut self, vid_pid: &str) -> Result<bool, ConfigError> {
+        Self::edit_usb_device(vid_pid, |entry| {
+            entry.force_bind = !entry.force_bind;
+            entry.force_bind
+        })
     }
 
     // Check if a device (by VID:PID) has force-bind enabled.
@@ -734,5 +769,32 @@ expire = 1234567890
         }
         // With 100 runs of 4-char random strings, we should have at least some variety
         assert!(suffixes.len() > 1, "Random suffixes should produce different values");
+    }
+}
+
+#[cfg(test)]
+mod settings_edit_tests {
+    use super::*;
+
+    #[test]
+    fn gui_settings_edit_preserves_cli_changes_since_the_form_loaded() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        let config = Config::default();
+        let mut manager = ConfigManager { config_path: path.clone(), config: config.clone() };
+        let mut externally_edited = config.clone();
+        externally_edited.settings.dark_mode = true;
+        ConfigManager::write_config(&path, &mut externally_edited).unwrap();
+
+        let mut requested = config.settings;
+        requested.colorful_icons = false;
+        manager.edit_config(|latest, previous| {
+            merge_changed(&mut latest.settings, &previous.settings, requested)
+        }).unwrap();
+
+        let content = text::read_text_only(&path).unwrap();
+        let actual: Config = toml::from_str(&content).unwrap();
+        assert!(actual.settings.dark_mode);
+        assert!(!actual.settings.colorful_icons);
     }
 }

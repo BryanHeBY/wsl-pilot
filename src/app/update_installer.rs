@@ -40,9 +40,9 @@ pub async fn download_installer<F>(
 where
     F: FnMut(UpdateProgress) + Send + 'static,
 {
-    let final_path = std::env::temp_dir().join(installer_file_name(version, arch));
-    let part_path = final_path.with_extension("exe.part");
-    let _ = tokio::fs::remove_file(&part_path).await;
+    let temp = std::env::temp_dir();
+    let installer = installer_file_name(version, arch);
+    let final_path = temp.join(&installer);
 
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
@@ -62,9 +62,13 @@ where
     }
 
     let total = resp.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(&part_path)
-        .await
+    let part_file = tempfile::Builder::new()
+        .prefix(&installer)
+        .suffix(".exe.part")
+        .tempfile_in(temp)
         .map_err(|e| e.to_string())?;
+    let (file, part_path) = part_file.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
 
     let mut downloaded: u64 = 0;
     let mut last_percent: i32 = -1;
@@ -74,7 +78,6 @@ where
     while let Some(chunk) = stream.next().await {
         if cancel.load(Ordering::Relaxed) {
             drop(file);
-            let _ = tokio::fs::remove_file(&part_path).await;
             return Err("cancelled".into());
         }
         let chunk = chunk.map_err(|e| format!("network: {}", e))?;
@@ -97,9 +100,7 @@ where
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
 
-    tokio::fs::rename(&part_path, &final_path)
-        .await
-        .map_err(|e| e.to_string())?;
+    part_path.persist(&final_path).map_err(|e| e.to_string())?;
 
     Ok(DownloadOutcome {
         path: final_path,
