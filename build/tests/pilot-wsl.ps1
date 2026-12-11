@@ -30,6 +30,9 @@ $journalRoot = Join-Path $env:LOCALAPPDATA 'WSL Pilot/intent'
 $guiProcess = $null
 $manual = $null
 $imported = $false
+$traceStarted = $false
+$traceName = "PilotSmoke-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+$tracePath = Join-Path $root 'wsl-processes.etl'
 
 function Read-PilotStatus {
     $reply = & $cliPath status $distro --json
@@ -66,6 +69,35 @@ function Wait-For([string]$description, [scriptblock]$check) {
         Start-Sleep -Milliseconds 500
     } until ([DateTime]::UtcNow -ge $deadline)
     throw "Timed out waiting for $description"
+}
+
+function Write-StopDiagnostics {
+    $manual.Refresh()
+    Write-Host "Manual WSL client PID=$($manual.Id) exited=$($manual.HasExited)"
+    Get-CimInstance Win32_Process -Filter "Name = 'wsl.exe' OR Name = 'wsl-pilot-gui.exe' OR Name = 'wslhost.exe'" |
+        Where-Object { $_.CommandLine -match [regex]::Escape($distro) -or $_.ExecutablePath -eq $guiPath } |
+        Select-Object Name, ProcessId, ParentProcessId, CommandLine | Format-List | Out-Host
+    Write-Host 'Windows distribution list:'
+    & wsl.exe --list --verbose | Out-Host
+    if (!$traceStarted) { return }
+    & logman.exe stop $traceName -ets | Out-Host
+    if ($LASTEXITCODE -ne 0) { return }
+    try {
+        Get-WinEvent -Path $tracePath -Oldest | ForEach-Object {
+            $fields = @{}
+            foreach ($field in ([xml]$_.ToXml()).Event.EventData.Data) {
+                $fields[$field.Name] = $field.'#text'
+            }
+            $timestamp = $_.TimeCreated.ToUniversalTime().ToString('o')
+            if ($_.Id -eq 1 -and $fields.ImageName -match '\\(?:wsl|wslhost|wslservice|wsl-pilot|wsl-pilot-gui)\.exe$') {
+                Write-Host "$timestamp $($fields.ImageName) PID=$($fields.ProcessID) parent=$($fields.ParentProcessID)"
+            } elseif ($fields.distroName -eq $distro) {
+                Write-Host "$timestamp $($_.ProviderName) $($_.TaskDisplayName) WSL instance=$($fields.instanceId) version=$($fields.version)"
+            }
+        }
+    } catch {
+        Write-Host "Could not read the Windows process trace: $_"
+    }
 }
 
 function Find-GuiLabel([string]$label) {
@@ -140,18 +172,11 @@ try {
     if ($LASTEXITCODE -ne 0 -or ($instanceRead | ConvertFrom-Json).settings.'distro-notes' -ne 'CLI native smoke') {
         throw "Could not read back Pilot settings for the fixture: $instanceRead"
     }
-    $guestConfig = Join-Path $root 'wsl.conf'
-    "[network]`ngenerateHosts = true" | Set-Content -LiteralPath $guestConfig -Encoding ASCII
-    $configWrite = & $cliPath distro config $distro set $guestConfig --start --json
-    if ($LASTEXITCODE -ne 0 -or !(($configWrite | ConvertFrom-Json).file_exists)) {
-        throw "Could not write the fixture's guest configuration: $configWrite"
-    }
-    $configRead = & $cliPath distro config $distro show --start --json
-    $manual.Refresh()
-    if ($LASTEXITCODE -ne 0 -or ($configRead | ConvertFrom-Json).contents -notmatch 'generateHosts = true' -or $manual.HasExited) {
-        throw "Guest configuration was lost or saving restarted WSL: $configRead"
-    }
-
+    $traceProviders = Join-Path $root 'wsl-trace-providers.txt'
+    @('Microsoft-Windows-Kernel-Process 0x10 4', '{B99CDB5A-039C-5046-E672-1A0DE0A40211} 0xffffffffffffffff 5') |
+        Set-Content -LiteralPath $traceProviders -Encoding ASCII
+    & logman.exe start $traceName -pf $traceProviders -o $tracePath -ets | Out-Null
+    $traceStarted = $LASTEXITCODE -eq 0
     & $cliPath keepalive $distro enable --json
     if ($LASTEXITCODE -ne 0) { throw 'Could not enable keepalive.' }
     & $cliPath keepalive $distro enable --json
@@ -177,16 +202,17 @@ try {
     & $cliPath keepalive $distro enable --json
     if ($LASTEXITCODE -ne 0) { throw 'Could not re-enable keepalive.' }
     Wait-For 'keepalive readiness before active stop' { (Read-PilotStatus).keepalive -eq 'running' }
-    $stopReply = & $cliPath stop $distro --json
-    if ($LASTEXITCODE -ne 0) { throw 'Could not stop disposable WSL.' }
-    $stopStatus = ($stopReply | ConvertFrom-Json).status
-    if ($stopStatus.actual -ne 'stopped' -or $stopStatus.keepalive -ne 'waiting') {
-        throw "Active stop did not confirm stopped/waiting: $stopReply"
-    }
-    # Keep the GUI open for longer than one full periodic refresh. The
-    # fixture's custom name must not cause the GUI to boot it for an icon.
-    $observeUntil = [DateTime]::UtcNow.AddSeconds(8)
     try {
+        $stopReply = & $cliPath stop $distro --json
+        if ($LASTEXITCODE -ne 0) { throw "Could not stop disposable WSL: $stopReply" }
+        $stopStatus = ($stopReply | ConvertFrom-Json).status
+        if ($stopStatus.actual -ne 'stopped' -or $stopStatus.keepalive -ne 'waiting') {
+            throw "Active stop did not confirm stopped/waiting: $stopReply"
+        }
+        $manual.Refresh()
+        if (!$manual.HasExited) { throw 'The manual WSL client was still alive after Stop.' }
+        # Observe through a full GUI refresh with the GUI open.
+        $observeUntil = [DateTime]::UtcNow.AddSeconds(8)
         Wait-For 'the distribution to stay stopped without rearming keepalive' {
             $status = Read-PilotStatus
             if ($status.actual -eq 'running' -or $status.keepalive -in @('starting', 'running', 'retrying')) {
@@ -196,8 +222,8 @@ try {
         }
     } catch {
         Write-Host "Latest CLI status: $((Read-PilotStatus) | ConvertTo-Json -Compress)"
-        Write-Host 'Windows distribution list:'
-        & wsl.exe --list --verbose | Out-Host
+        Write-StopDiagnostics
+        $traceStarted = $false
         throw
     }
     Wait-For 'the stopped instance and waiting state in the GUI' {
@@ -241,6 +267,18 @@ filesystem = "btrfs"
         throw "WSL 1 was blocked by a shared WSL 2 startup disk: $answer"
     }
     Wait-For 'keepalive readiness before explicit shutdown' { (Read-PilotStatus).keepalive -eq 'running' }
+    $manual = Start-Process -FilePath wsl.exe -ArgumentList "--distribution $distro --exec sleep 300" -WindowStyle Hidden -PassThru
+    $guestConfig = Join-Path $root 'wsl.conf'
+    "[network]`ngenerateHosts = true" | Set-Content -LiteralPath $guestConfig -Encoding ASCII
+    $configWrite = & $cliPath distro config $distro set $guestConfig --start --json
+    if ($LASTEXITCODE -ne 0 -or !(($configWrite | ConvertFrom-Json).file_exists)) {
+        throw "Could not write the fixture's guest configuration: $configWrite"
+    }
+    $configRead = & $cliPath distro config $distro show --start --json
+    $manual.Refresh()
+    if ($LASTEXITCODE -ne 0 -or ($configRead | ConvertFrom-Json).contents -notmatch 'generateHosts = true' -or $manual.HasExited) {
+        throw "Guest configuration was lost or saving restarted WSL: $configRead"
+    }
     $shutdownReply = & $cliPath shutdown --yes --json
     if ($LASTEXITCODE -ne 0 -or ($shutdownReply | ConvertFrom-Json).kind -ne 'wsl-shutdown') {
         throw "WSL shutdown failed: $shutdownReply"
@@ -263,6 +301,7 @@ filesystem = "btrfs"
     }
     $imported = $false
 } finally {
+    if ($traceStarted) { & logman.exe stop $traceName -ets | Out-Null }
     if ($guiProcess -and !$guiProcess.HasExited) { Stop-Process -Id $guiProcess.Id }
     Get-CimInstance Win32_Process -Filter "Name = 'wsl-pilot-gui.exe'" |
         Where-Object { $_.ExecutablePath -eq $guiPath -and $_.CommandLine -match '/pilot-background(?:\s|$)' } |

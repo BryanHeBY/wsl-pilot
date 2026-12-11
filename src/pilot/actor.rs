@@ -336,6 +336,12 @@ impl<B: Backend> Actor<B> {
             self.backoff(recover);
             return;
         }
+        if !recover {
+            self.status.actual = self.backend.observe().await;
+            if self.status.actual != Actual::Running {
+                return;
+            }
+        }
         match self.backend.spawn_keepalive() {
             Ok(child) => self.child = Some((child, Instant::now(), recover)),
             Err(error) => {
@@ -494,10 +500,15 @@ impl<B: Backend> Actor<B> {
         self.status.compact_failed = false;
         let release = self.release().await;
         let result = self.backend.terminate().await;
-        self.status.actual = if strict && result.is_ok() {
-            self.wait_for_stopped().await
-        } else {
+        self.status.actual = if release.is_err() || (strict && result.is_err()) {
             self.backend.observe().await
+        } else {
+            self.wait_for_stopped(if strict {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(2)
+            })
+            .await
         };
         self.status.operation = Activity::Idle;
         if let Err(error) = release {
@@ -507,6 +518,7 @@ impl<B: Backend> Actor<B> {
             return Err(error);
         }
         if self.status.actual != Actual::Stopped {
+            self.stop_requires_terminate = true;
             return result.and(Err(io::Error::other(
                 "Windows did not confirm the distribution stopped",
             )));
@@ -529,14 +541,29 @@ impl<B: Backend> Actor<B> {
         verdict
     }
 
-    async fn wait_for_stopped(&self) -> Actual {
+    async fn wait_for_stopped(&self, confirmation_interval: Duration) -> Actual {
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut confirm_at = None;
         loop {
-            match time::timeout_at(deadline, self.backend.observe()).await {
-                Ok(Actual::Stopped) => return Actual::Stopped,
-                Ok(actual) if Instant::now() >= deadline => return actual,
-                Ok(_) => time::sleep(Duration::from_millis(250)).await,
-                Err(_) => return Actual::Unknown,
+            let Ok(actual) = time::timeout_at(deadline, self.backend.observe()).await else {
+                return Actual::Unknown;
+            };
+            let now = Instant::now();
+            if actual == Actual::Stopped {
+                let confirm_at = *confirm_at.get_or_insert(now + confirmation_interval);
+                if now >= confirm_at {
+                    return Actual::Stopped;
+                }
+                if now >= deadline {
+                    return Actual::Unknown;
+                }
+                time::sleep_until(confirm_at.min(deadline)).await;
+            } else {
+                if now >= deadline {
+                    return actual;
+                }
+                confirm_at = None;
+                time::sleep_until((now + Duration::from_millis(250)).min(deadline)).await;
             }
         }
     }
@@ -595,18 +622,25 @@ mod tests {
         finish_stop: Arc<tokio::sync::Notify>,
         pause_stop: AtomicBool,
         block_startup_mounts: AtomicBool,
+        stop_during_startup_mounts: AtomicBool,
         fail_stop: AtomicBool,
         observe_unknown: AtomicBool,
         release_fault: AtomicUsize,
+        stop_samples: std::sync::Mutex<std::collections::VecDeque<Actual>>,
     }
 
     impl Backend for Fake {
         fn startup_mounts(&self) -> Work<io::Result<()>> {
             let blocked = self.block_startup_mounts.load(Ordering::SeqCst);
+            let stopped = self.stop_during_startup_mounts.load(Ordering::SeqCst);
+            let running = self.running.clone();
             Box::pin(async move {
                 if blocked {
                     Err(io::ErrorKind::TimedOut.into())
                 } else {
+                    if stopped {
+                        running.store(false, Ordering::SeqCst);
+                    }
                     Ok(())
                 }
             })
@@ -651,8 +685,15 @@ mod tests {
         fn observe(&self) -> Work<Actual> {
             let running = self.running.clone();
             let unknown = self.observe_unknown.load(Ordering::SeqCst);
+            let scripted = if self.stops.load(Ordering::SeqCst) > 0 {
+                self.stop_samples.lock().unwrap().pop_front()
+            } else {
+                None
+            };
             Box::pin(async move {
-                if unknown {
+                if let Some(actual) = scripted {
+                    actual
+                } else if unknown {
                     Actual::Unknown
                 } else if running.load(Ordering::SeqCst) {
                     Actual::Running
@@ -815,6 +856,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn passive_keepalive_rechecks_after_mount_preflight() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fake = Arc::new(Fake::default());
+        fake.running.store(true, Ordering::SeqCst);
+        fake.stop_during_startup_mounts
+            .store(true, Ordering::SeqCst);
+        let actor = start(fake.clone(), dir.path().join("fixture"), false)?;
+
+        actor.apply(Operation::Keepalive(true)).await?;
+        assert_eq!(actor.subscribe().borrow().actual, Actual::Stopped);
+        assert_eq!(actor.subscribe().borrow().keepalive, Keepalive::Waiting);
+        assert_eq!(fake.spawns.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn all_four_login_combinations_only_launch_when_configured() -> io::Result<()> {
         for (login, keepalive) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = tempfile::tempdir()?;
@@ -903,6 +960,30 @@ mod tests {
             assert_eq!(client.subscribe().borrow().actual, Actual::Stopped);
             assert!(!journal::read(&path, false)?.pending_stop);
         }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_does_not_acknowledge_an_isolated_stopped_sample() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixture");
+        let fake = Arc::new(Fake::default());
+        fake.running.store(true, Ordering::SeqCst);
+        let actor = start(fake.clone(), path.clone(), false)?;
+        actor.apply(Operation::Keepalive(true)).await?;
+        let samples = [
+            Actual::Stopped,
+            Actual::Running,
+            Actual::Stopped,
+            Actual::Stopped,
+        ];
+        fake.stop_samples.lock().unwrap().extend(samples);
+
+        actor.apply(Operation::Stop).await?;
+        assert!(fake.stop_samples.lock().unwrap().is_empty());
+        assert_eq!(fake.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(actor.subscribe().borrow().keepalive, Keepalive::Waiting);
+        assert!(!journal::read(&path, false)?.pending_stop);
         Ok(())
     }
 
