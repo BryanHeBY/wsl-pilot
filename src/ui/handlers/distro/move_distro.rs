@@ -179,7 +179,13 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
                     return;
                 }
 
-                // 1. Sync Validations
+                let distros = app.get_distros();
+                let version = (0..distros.row_count())
+                    .filter_map(|i| distros.row_data(i))
+                    .find(|distro| distro.name == source_name)
+                    .map(|distro| distro.version.to_string())
+                    .unwrap_or_else(|| "2".to_owned());
+
                 let p = std::path::Path::new(target_path.as_str());
                 if p.exists() {
                     if p.is_dir() {
@@ -193,45 +199,17 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
                         app.set_move_error(i18n::t("dialog.path_is_not_dir").into());
                         return;
                     }
-                } else {
+                } else if version != "2" {
                     if let Err(e) = std::fs::create_dir_all(p) {
                         app.set_move_error(i18n::tr("dialog.mkdir_failed", &[e.to_string()]).into());
                         return;
                     }
                 }
 
-                // Get distro version
-                let mut version = "2".to_string();
-                let distros = app.get_distros();
-                for i in 0..distros.row_count() {
-                    if let Some(d) = distros.row_data(i) {
-                        if d.name == source_name {
-                            version = d.version.to_string();
-                            break;
-                        }
-                    }
-                }
-
                 app.set_move_error("".into());
                 
                 if version == "2" {
-                    // Check if there are other running distros
-                    let mut running_names = Vec::new();
-                    for i in 0..distros.row_count() {
-                        if let Some(d) = distros.row_data(i) {
-                            if d.status.as_str() == "Running" && d.name != source_name {
-                                running_names.push(d.name.to_string());
-                            }
-                        }
-                    }
-                    
-                    let warning_msg = if running_names.is_empty() {
-                        i18n::t("dialog.move_wsl2_shutdown_warning_no_running")
-                    } else {
-                        let other_distros = running_names.join(", ");
-                        i18n::tr("dialog.move_wsl2_shutdown_warning", &[other_distros])
-                    };
-                    
+                    let warning_msg = i18n::tr("dialog.move_wsl2_stopped_confirmation", &[source_name.clone()]);
                     app.set_move_confirm_message(warning_msg.into());
                     app.set_show_move_confirm(true);
                     app.set_show_move_dialog(false); 

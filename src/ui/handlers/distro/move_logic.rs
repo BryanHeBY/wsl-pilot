@@ -23,7 +23,6 @@ pub fn run_move_process(
 
         let dashboard = {
             let state = as_ptr.lock().await;
-            state.distro_manager.mark_distro_stopped(&source_name).await;
             state.distro_manager.clone()
         };
         dashboard.set_manual_operation(true);
@@ -33,61 +32,25 @@ pub fn run_move_process(
             app.set_task_status_text(msg.into());
         }
 
-        let mut size_str = "0 MB".to_string();
-        if version == "2" {
-             let info_res = crate::wsl::ops::info::get_distro_information(dashboard.executor(), &source_name).await;
-             if info_res.success {
-                 if let Some(info) = info_res.data {
-                     if !info.vhdx_size.is_empty() {
-                         size_str = info.vhdx_size;
-                     }
-                 }
-             }
-        }
-        
-        if let Some(app) = ah_move.upgrade() {
-            let msg = i18n::tr("operation.moving_wsl2_msg", &[source_name.clone(), size_str.clone()]);
-            app.set_task_status_text(msg.into());
-        }
-
-        if version == "2" {
-            let _ = dashboard.shutdown_wsl().await;
-            tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
-        } else {
-            let _ = dashboard.stop_distro(&source_name).await;
-            tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
-        }
-        
         let old_install_location = dashboard.executor().get_distro_install_location(&source_name).await.data;
 
         let result = if version == "2" {
             if let Some(app) = ah_move.upgrade() {
+                let size_str = wsl_pilot::pilot::wsl::registered_disk_size(&source_name)
+                    .map(|size| format!("{:.2} GB", size as f64 / 1024_f64.powi(3)))
+                    .unwrap_or_else(|_| i18n::t("dialog.processing"));
                 let msg = i18n::tr("operation.moving_wsl2_msg", &[source_name.clone(), size_str]);
                 app.set_task_status_text(msg.into());
             }
 
-            let mut move_res = crate::wsl::models::WslCommandResult::error("".into(), "".into());
-            for attempt in 1..=5 {
-                if attempt > 1 {
-                    info!("WSL 2 Move: Retry attempt {} after delay...", attempt);
-                    tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
-                }
-                
-                // Yield to keep UI responsive during retries
-                tokio::task::yield_now().await;
-                move_res = dashboard.move_distro(&source_name, &target_path).await;
-                
-                if move_res.success {
-                    break;
-                }
-                
-                if move_res.output.contains("ERROR_SHARING_VIOLATION") || move_res.output.contains("0x80070020") {
-                    continue;
-                }
-            }
-            move_res
+            dashboard.move_distro(&source_name, &target_path).await
         } else {
-            move_wsl1(ah_move.clone(), as_ptr.clone(), &source_name, &target_name, &target_path).await
+            let stopped = dashboard.stop_distro(&source_name).await;
+            if stopped.success {
+                move_wsl1(ah_move.clone(), as_ptr.clone(), &source_name, &target_name, &target_path).await
+            } else {
+                stopped
+            }
         };
 
         if let Some(app) = ah_move.upgrade() {
@@ -210,11 +173,11 @@ async fn move_wsl1(
     // Yield before long-running import
     tokio::task::yield_now().await;
     let import_result = {
-        let dashboard = {
+        let executor = {
             let state = as_ptr.lock().await;
-            state.distro_manager.clone()
+            state.distro_manager.executor().clone()
         };
-        dashboard.import_distro(target_name, target_path, &temp_file_str).await
+        executor.execute_command(&["--import", target_name, target_path, &temp_file_str, "--version", "1"]).await
     };
 
     if !import_result.success {
@@ -226,17 +189,10 @@ async fn move_wsl1(
         };
     }
 
-    // Yield before verification
-    tokio::task::yield_now().await;
-    let verify_result = {
-        let executor = {
-            let state = as_ptr.lock().await;
-            state.distro_manager.executor().clone()
-        };
-        executor.execute_command(&["-l", "-v"]).await
-    };
+    use wsl_pilot::pilot::distro_cli::{DistroCommand, execute};
+    let verify_result = execute(DistroCommand::Detail(target_name.to_owned())).await;
 
-    if verify_result.success && verify_result.output.contains(target_name) {
+    if verify_result.is_ok_and(|result| result["distro"]["version"].as_u64() == Some(1)) {
         info!("WSL1 Move: Success, cleaning up temp file");
         let _ = std::fs::remove_file(&temp_file_str);
         WslCommandResult::success("Move successful".into(), None)

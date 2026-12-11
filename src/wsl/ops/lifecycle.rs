@@ -208,39 +208,13 @@ pub async fn delete_distro(executor: &WslCommandExecutor, config_manager: &Confi
 }
 
 pub async fn move_distro(_executor: &WslCommandExecutor, distro_name: &str, new_path: &str) -> WslCommandResult<String> {
-    info!("Operation: Move WSL distribution (elevated) - {} to {}", distro_name, new_path);
+    use wsl_pilot::pilot::distro_cli::{DistroCommand, execute};
 
-    // Always use elevated execution to avoid E_ACCESSDENIED on WSL 2.7.8.0+
-    let cmd = format!("wsl --manage \"{}\" --move \"{}\"", distro_name, new_path);
-
-    let res = tokio::task::spawn_blocking(move || {
-        crate::utils::system::run_invisible_elevated_command(&cmd)
-    }).await.unwrap_or_else(|e| Err(e.to_string()));
-
-    if let Err(e) = res {
-        error!("Elevated move failed: {}", e);
-        return WslCommandResult::error(String::new(), e);
-    }
-
-    // Verify the move actually succeeded by checking registry
-    match super::info::get_distro_install_location(_executor, distro_name).await {
-        result if result.success => {
-            if let Some(ref location) = result.data {
-                let loc_norm = location.replace('\\', "/").trim_end_matches('/').to_string();
-                let new_norm = new_path.replace('\\', "/").trim_end_matches('/').to_string();
-                
-                if loc_norm.eq_ignore_ascii_case(&new_norm) || loc_norm.contains(&new_norm) {
-                    info!("Move verified: distro '{}' now at '{}'", distro_name, location);
-                    return WslCommandResult::success("Move successful".to_string(), None);
-                }
-            }
-            error!("Move verification failed: distro '{}' not at expected path '{}'", distro_name, new_path);
-            WslCommandResult::error(String::new(), format!("Move verification failed: distro location did not change to '{}'", new_path))
-        }
-        _ => {
-            warn!("Could not verify move: failed to read distro location from registry");
-            // Elevated command succeeded but can't verify - assume success
-            WslCommandResult::success("Move completed (unverified)".to_string(), None)
-        }
+    match execute(DistroCommand::Move {
+        name: distro_name.to_owned(),
+        destination: new_path.into(),
+    }).await {
+        Ok(_) => WslCommandResult::success(String::new(), None),
+        Err(error) => WslCommandResult::error(String::new(), error.to_string()),
     }
 }

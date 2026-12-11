@@ -566,7 +566,7 @@ mod windows_backend {
                     if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
     }
 
-    fn destination(path: &Path) -> io::Result<PathBuf> {
+    fn normalized_destination(path: &Path) -> io::Result<PathBuf> {
         if !local_path(path) {
             return Err(invalid("expected an absolute local-drive destination"));
         }
@@ -584,9 +584,41 @@ mod windows_backend {
                 "destination parent must be an existing local-drive directory",
             ));
         }
-        let normalized = parent.join(leaf);
+        Ok(parent.join(leaf))
+    }
+
+    fn destination(path: &Path) -> io::Result<PathBuf> {
+        let normalized = normalized_destination(path)?;
         missing(&normalized)?;
         Ok(normalized)
+    }
+
+    fn move_destination(path: &Path) -> io::Result<PathBuf> {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        let normalized = normalized_destination(path)?;
+        match fs::symlink_metadata(&normalized) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(normalized),
+            Err(error) => Err(error),
+            Ok(metadata)
+                if metadata.is_dir()
+                    && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 =>
+            {
+                if fs::read_dir(&normalized)?.next().transpose()?.is_none() {
+                    Ok(normalized)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "move destination must be empty",
+                    ))
+                }
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "move destination is not an ordinary directory",
+            )),
+        }
     }
 
     fn local_source(path: &Path, vhd: bool) -> io::Result<PathBuf> {
@@ -810,11 +842,20 @@ mod windows_backend {
                 "native move requires WSL 2",
             ));
         }
-        let target = destination(target)?;
+        let target = move_destination(target)?;
         let args = move_args(name, &target)?;
         require_stopped(system, name).await?;
         // MoveDistribution also checks for a running instance while holding the WSL service lock.
-        ensure_success(wsl(system).args(args).output().await?, "move", true)?;
+        ensure_success(wsl(system).args(args).output().await?, "move", true).map_err(|error| {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                io::Error::new(
+                    error.kind(),
+                    format!("{error}. Run WSL Pilot as administrator and retry"),
+                )
+            } else {
+                error
+            }
+        })?;
         let disk = super::super::disks::registered_disk(name)?;
         if fs::canonicalize(&disk)?.parent() != Some(fs::canonicalize(&target)?.as_path()) {
             return Err(io::Error::other(
@@ -1022,6 +1063,25 @@ mv -fT -- "$tmp" /etc/wsl.conf"#;
         assert!(lock_source(&path).is_err());
         drop(writer);
         assert!(lock_source(&path).is_ok());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn windows_move_accepts_a_new_or_empty_directory_but_never_an_occupied_target() -> io::Result<()>
+    {
+        let temporary = tempfile::tempdir()?;
+        let target = temporary.path().join("disposable move fixture");
+        let normalized = move_destination(&target)?;
+        assert!(!target.exists());
+        fs::create_dir(&target)?;
+        assert_eq!(move_destination(&target)?, normalized);
+        fs::write(target.join("existing.vhdx"), b"untouched")?;
+        assert_eq!(
+            move_destination(&target).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(target.join("existing.vhdx"))?, b"untouched");
         Ok(())
     }
 
