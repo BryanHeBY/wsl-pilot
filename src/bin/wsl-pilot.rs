@@ -201,6 +201,25 @@ mod windows_cli {
         };
         let command = match args {
             DiskArgs::List => DiskCommand::List,
+            DiskArgs::DiscoverPhysical(index) => DiskCommand::DiscoverPhysical(index),
+            DiskArgs::RememberPhysical(index) => DiskCommand::RememberPhysical(index),
+            DiskArgs::RequiredList => DiskCommand::RequiredList,
+            DiskArgs::RequiredSet {
+                record_id,
+                partuuid,
+                filesystem_uuid,
+                filesystem,
+            } => DiskCommand::RequiredSet {
+                record_id,
+                partuuid,
+                filesystem_uuid,
+                filesystem,
+            },
+            DiskArgs::RequiredClear(record_id) => DiskCommand::RequiredClear(record_id),
+            DiskArgs::RequiredVerify(record_id) => DiskCommand::RequiredVerify(record_id),
+            DiskArgs::RememberedList => DiskCommand::RememberedList,
+            DiskArgs::Restore(record_id) => DiskCommand::Restore(record_id),
+            DiskArgs::Remove(record_id) => DiskCommand::Remove(record_id),
             DiskArgs::Unmount(disk) => DiskCommand::Unmount(target(disk)),
             DiskArgs::EnsurePhysical {
                 partuuid,

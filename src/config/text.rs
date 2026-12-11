@@ -19,11 +19,22 @@ pub fn read_text(path: &Path) -> io::Result<String> {
     let (text, canonical) = decode(&bytes);
     if !canonical {
         match fs::write(path, text.as_bytes()) {
-            Ok(_) => info!("Normalized config file encoding to UTF-8 (no BOM): {}", path.display()),
-            Err(e) => warn!("Failed to rewrite config file as UTF-8 ({}): {}", path.display(), e),
+            Ok(_) => info!(
+                "Normalized config file encoding to UTF-8 (no BOM): {}",
+                path.display()
+            ),
+            Err(e) => warn!(
+                "Failed to rewrite config file as UTF-8 ({}): {}",
+                path.display(),
+                e
+            ),
         }
     }
     Ok(text)
+}
+
+pub fn read_text_only(path: &Path) -> io::Result<String> {
+    fs::read(path).map(|bytes| decode(&bytes).0)
 }
 
 // Decode raw bytes, returning the text and whether it was already canonical UTF-8 without BOM.
@@ -73,7 +84,9 @@ fn looks_like_utf16_le(bytes: &[u8]) -> bool {
 // Decode with the system ANSI code page (GBK on zh-CN systems).
 #[cfg(target_os = "windows")]
 fn decode_ansi(bytes: &[u8]) -> String {
-    use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+    use windows::Win32::Globalization::{
+        CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
+    };
 
     if bytes.is_empty() {
         return String::new();

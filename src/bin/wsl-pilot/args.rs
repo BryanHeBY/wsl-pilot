@@ -10,6 +10,12 @@ pub const HELP: &str = "Usage: wsl-pilot list [--json]
        wsl-pilot distro export DISTRO FILE --vhd [--json]
        wsl-pilot distro import DISTRO INSTALL-DIR FILE [--version {1|2}] [--vhd] [--json]
        wsl-pilot disk list [--json]
+       wsl-pilot disk discover-physical INDEX [--json]
+       wsl-pilot disk remember-physical INDEX [--json]
+       wsl-pilot disk required {list|verify [RECORD-ID]|clear RECORD-ID} [--json]
+       wsl-pilot disk required set RECORD-ID PARTUUID UUID FSTYPE [--json]
+       wsl-pilot disk remembered [--json]
+       wsl-pilot disk {restore|remove} RECORD-ID [--json]
        wsl-pilot disk ensure-physical PARTUUID UUID FSTYPE [--json]
        wsl-pilot disk mount {physical INDEX|vhd PATH} [--bare | --name NAME --partition N --type FS --options OPTIONS] [--json]
        wsl-pilot disk unmount {physical INDEX|vhd PATH} [--json]
@@ -34,6 +40,20 @@ pub struct MountOptions {
 #[derive(Debug, PartialEq, Eq)]
 pub enum DiskArgs {
     List,
+    DiscoverPhysical(u32),
+    RememberPhysical(u32),
+    RequiredList,
+    RequiredSet {
+        record_id: String,
+        partuuid: String,
+        filesystem_uuid: String,
+        filesystem: String,
+    },
+    RequiredClear(String),
+    RequiredVerify(Option<String>),
+    RememberedList,
+    Restore(String),
+    Remove(String),
     Mount(Target, MountOptions),
     Unmount(Target),
     EnsurePhysical {
@@ -167,6 +187,31 @@ pub fn distro_command(words: &[&str]) -> io::Result<DistroArgs> {
 pub fn disk(words: &[&str]) -> io::Result<DiskArgs> {
     match words {
         ["list"] => Ok(DiskArgs::List),
+        ["discover-physical", index] => Ok(DiskArgs::DiscoverPhysical(number(
+            index,
+            "physical disk index",
+        )?)),
+        ["remember-physical", index] => Ok(DiskArgs::RememberPhysical(number(
+            index,
+            "physical disk index",
+        )?)),
+        ["required", "list"] => Ok(DiskArgs::RequiredList),
+        ["required", "set", record_id, partuuid, uuid, kind] => Ok(DiskArgs::RequiredSet {
+            record_id: value(record_id, "record ID")?.into(),
+            partuuid: value(partuuid, "PARTUUID")?.into(),
+            filesystem_uuid: value(uuid, "filesystem UUID")?.into(),
+            filesystem: value(kind, "filesystem type")?.into(),
+        }),
+        ["required", "clear", record_id] => Ok(DiskArgs::RequiredClear(
+            value(record_id, "record ID")?.into(),
+        )),
+        ["required", "verify"] => Ok(DiskArgs::RequiredVerify(None)),
+        ["required", "verify", record_id] => Ok(DiskArgs::RequiredVerify(Some(
+            value(record_id, "record ID")?.into(),
+        ))),
+        ["remembered"] => Ok(DiskArgs::RememberedList),
+        ["restore", record_id] => Ok(DiskArgs::Restore(value(record_id, "record ID")?.into())),
+        ["remove", record_id] => Ok(DiskArgs::Remove(value(record_id, "record ID")?.into())),
         ["ensure-physical", partuuid, uuid, kind] => Ok(DiskArgs::EnsurePhysical {
             partuuid: value(partuuid, "PARTUUID")?.into(),
             filesystem_uuid: value(uuid, "filesystem UUID")?.into(),
@@ -223,15 +268,71 @@ pub fn disk(words: &[&str]) -> io::Result<DiskArgs> {
             }
             Ok(DiskArgs::Mount(target, options))
         }
-        _ => Err(invalid(
-            "expected disk list, mount TARGET, or unmount TARGET",
-        )),
+        _ => Err(invalid("invalid disk command; see wsl-pilot --help")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_startup_disk_rules_without_mount_or_global_detach_options() {
+        assert_eq!(
+            disk(&["discover-physical", "0"]).unwrap(),
+            DiskArgs::DiscoverPhysical(0)
+        );
+        assert_eq!(
+            disk(&["remember-physical", "12"]).unwrap(),
+            DiskArgs::RememberPhysical(12)
+        );
+        assert_eq!(disk(&["required", "list"]).unwrap(), DiskArgs::RequiredList);
+        assert_eq!(
+            disk(&["required", "verify"]).unwrap(),
+            DiskArgs::RequiredVerify(None)
+        );
+        assert_eq!(
+            disk(&["required", "verify", "physical-1"]).unwrap(),
+            DiskArgs::RequiredVerify(Some("physical-1".into())),
+        );
+        assert_eq!(
+            disk(&[
+                "required",
+                "set",
+                "physical-1",
+                "part-uuid",
+                "fs-uuid",
+                "btrfs"
+            ])
+            .unwrap(),
+            DiskArgs::RequiredSet {
+                record_id: "physical-1".into(),
+                partuuid: "part-uuid".into(),
+                filesystem_uuid: "fs-uuid".into(),
+                filesystem: "btrfs".into(),
+            },
+        );
+        assert_eq!(disk(&["remembered"]).unwrap(), DiskArgs::RememberedList);
+        assert_eq!(
+            disk(&["restore", "saved"]).unwrap(),
+            DiskArgs::Restore("saved".into())
+        );
+        assert_eq!(
+            disk(&["remove", "saved"]).unwrap(),
+            DiskArgs::Remove("saved".into())
+        );
+        for flags in [
+            &["discover-physical", "-1"][..],
+            &["required", "set", "saved", "part-uuid", "fs-uuid"],
+            &["required", "verify", "--mount"],
+            &["required", "clear"],
+            &["required", "clear", "--all"],
+            &["restore", "saved", "--shutdown"],
+            &["remove", "--all"],
+        ] {
+            assert!(disk(flags).is_err(), "{flags:?}");
+        }
+    }
 
     #[test]
     fn help_lists_the_added_commands_and_explicit_disk_targets() {

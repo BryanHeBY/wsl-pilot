@@ -126,15 +126,14 @@ export component MountDiskCard inherits Rectangle {
                     }
                 }
 
-                // Delete (unmount + remove from config)
+                // Remove the saved mount record
                 VerticalLayout {
                     alignment: center;
                     ActionIcon {
                         icon: "\u{E74D}"; // Delete icon
                         is_font_icon: true;
-                        show_shield: true;
                         icon_type: "rose";
-                        tooltip: AppI18n.t("mount_disk.delete", [AppI18n.version]);
+                        tooltip: AppI18n.t("mount_disk.forget", [AppI18n.version]);
                         clicked => { root.delete_clicked(disk.disk_path); }
                     }
                 }
@@ -150,15 +149,14 @@ export component MountDiskCard inherits Rectangle {
                 spacing: 8px;
                 alignment: center;
 
-                // Delete (unmount + remove from config)
+                // Remove the saved mount record
                 VerticalLayout {
                     alignment: center;
                     ActionIcon {
                         icon: "\u{E74D}"; // Delete icon
                         is_font_icon: true;
-                        show_shield: true;
                         icon_type: "rose";
-                        tooltip: AppI18n.t("mount_disk.delete", [AppI18n.version]);
+                        tooltip: AppI18n.t("mount_disk.forget", [AppI18n.version]);
                         clicked => { root.delete_clicked(disk.disk_path); }
                     }
                 }

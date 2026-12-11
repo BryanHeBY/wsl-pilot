@@ -32,28 +32,4 @@ pub struct MountParams {
     pub bare: bool,
 }
 
-// Persisted record of a mounted disk in mount.toml
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct MountedDiskRecord {
-    pub mount_id: String,
-    pub disk_path: String,
-    pub disk_type: String, // "physical" or "vhd"
-    pub mount_point: String,
-    pub mount_time: String,
-    pub is_bare: bool,
-    #[serde(default = "default_mounted_true")]
-    pub is_mounted: bool,
-    #[serde(default)]
-    pub partition: Option<String>,
-    #[serde(default)]
-    pub filesystem: Option<String>,
-    #[serde(default)]
-    pub mount_options: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-}
-
-fn default_mounted_true() -> bool {
-    true
-}
+pub use wsl_pilot::pilot::disk_cli::MountedDiskRecord;

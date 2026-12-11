@@ -3,6 +3,12 @@
 //! Explicit WSL disk operations for the foreground CLI. These commands never
 //! delegate to the lifecycle daemon, request elevation, or bring a disk offline.
 
+#[path = "mount_profile.rs"]
+pub(super) mod mount_profile;
+
+pub use mount_profile::{MountDiskConfig, MountedDiskRecord};
+
+pub use super::startup_mounts::PhysicalIdentity;
 use std::{
     ffi::OsString,
     io,
@@ -28,6 +34,20 @@ pub struct MountSpec {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DiskCommand {
     List,
+    DiscoverPhysical(u32),
+    RequiredList,
+    RequiredSet {
+        record_id: String,
+        partuuid: String,
+        filesystem_uuid: String,
+        filesystem: String,
+    },
+    RequiredClear(String),
+    RequiredVerify(Option<String>),
+    RememberedList,
+    RememberPhysical(u32),
+    Restore(String),
+    Remove(String),
     Mount(MountSpec),
     Unmount(DiskTarget),
     EnsurePhysical {
@@ -39,6 +59,81 @@ pub enum DiskCommand {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn physical_number(path: &str) -> Option<u32> {
+    let (prefix, suffix) = path.split_at_checked(r"\\.\PHYSICALDRIVE".len())?;
+    if !prefix.eq_ignore_ascii_case(r"\\.\PHYSICALDRIVE")
+        || suffix.is_empty()
+        || !suffix.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    suffix.parse().ok()
+}
+
+fn record_physical_number(record: &MountedDiskRecord) -> io::Result<u32> {
+    if record.is_bare
+        && record.disk_type == "physical"
+        && let Some(number) = physical_number(&record.disk_path)
+    {
+        return Ok(number);
+    }
+    Err(invalid("expected a remembered bare physical disk"))
+}
+
+fn exact_identity(
+    choices: &[PhysicalIdentity],
+    requested: &PhysicalIdentity,
+) -> io::Result<PhysicalIdentity> {
+    choices
+        .iter()
+        .find(|choice| {
+            choice.partuuid.eq_ignore_ascii_case(&requested.partuuid)
+                && choice.uuid.eq_ignore_ascii_case(&requested.uuid)
+                && choice.filesystem == requested.filesystem
+        })
+        .cloned()
+        .ok_or_else(|| invalid("the exact partition and filesystem were not found on this disk"))
+}
+
+fn remembered_mount_name(point: &str) -> Option<&str> {
+    point
+        .strip_prefix("/mnt/wsl/")
+        .filter(|name| valid_name(name))
+}
+
+fn remembered_vhd_spec(record: &MountedDiskRecord) -> io::Result<MountSpec> {
+    let mut spec = MountSpec {
+        target: DiskTarget::Vhd(PathBuf::from(&record.disk_path)),
+        bare: record.is_bare,
+        name: None,
+        partition: None,
+        filesystem: None,
+        options: None,
+    };
+    if !record.is_bare {
+        let nonempty = |field: &Option<String>| {
+            field
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let name = remembered_mount_name(&record.mount_point)
+            .ok_or_else(|| invalid("invalid remembered mount point"))?;
+        spec.name = Some(name.to_owned());
+        spec.partition = nonempty(&record.partition)
+            .map(|p| {
+                p.parse::<u32>()
+                    .map_err(|_| invalid("invalid remembered partition number"))
+            })
+            .transpose()?;
+        spec.filesystem = nonempty(&record.filesystem);
+        spec.options = nonempty(&record.mount_options);
+    }
+    mount_args(&spec)?;
+    Ok(spec)
 }
 
 fn image_extension(path: &Path) -> bool {
@@ -285,13 +380,17 @@ fn resolve_startup_disk(inventory: &StartupPhysicalInventory, guid: &str) -> io:
 pub(super) use windows_backend::attach_startup_physical;
 
 #[cfg(windows)]
-pub use windows_backend::{execute, startup_physical_choices};
+pub use windows_backend::{
+    execute, forget_remembered_path, save_required_physical, startup_physical_choices,
+};
 
 #[cfg(windows)]
 mod windows_backend {
+    use super::super::{startup_mounts as startup, wsl};
     use super::*;
     use serde::Deserialize;
     use serde_json::{Value, json};
+    use startup::GlobalPhysical;
     use std::{
         fs::{self, OpenOptions},
         os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt},
@@ -606,10 +705,329 @@ Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $rows -Compress
         Ok(())
     }
 
+    pub fn save_required_physical(rule: GlobalPhysical, number: u32) -> io::Result<()> {
+        MountDiskConfig::edit(|config| {
+            let record = config.record(&rule.record_id)?;
+            if record_physical_number(record)? != number {
+                return Err(invalid("mount record changed; select it again"));
+            }
+            if !record.physical_identities.is_empty() {
+                exact_identity(&record.physical_identities, &rule.identity)?;
+            }
+            let id = rule.record_id.clone();
+            wsl::set_global_physical_rule(&id, Some(rule))?;
+            Ok(((), false))
+        })
+        .map(|_| ())
+    }
+
+    fn forget_remembered_disk(id: &str) -> io::Result<MountedDiskRecord> {
+        MountDiskConfig::edit(|config| {
+            let record = config.forget(id, &wsl::global_physical_rules()?)?;
+            Ok((record, true))
+        })
+        .map(|(_, record)| record)
+    }
+
+    pub fn forget_remembered_path(path: &str) -> io::Result<()> {
+        MountDiskConfig::edit(|config| {
+            let mut records = config
+                .mounted_disks
+                .iter()
+                .filter(|record| record.disk_path == path);
+            let id = records
+                .next()
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "disk record was not found")
+                })?
+                .mount_id
+                .clone();
+            if records.next().is_some() {
+                return Err(invalid("multiple records match this disk path"));
+            }
+            config.forget(&id, &wsl::global_physical_rules()?)?;
+            Ok(((), true))
+        })
+        .map(|_| ())
+    }
+
+    fn preferred_identity<'a>(
+        record: &'a MountedDiskRecord,
+        rules: &'a [GlobalPhysical],
+    ) -> Option<&'a PhysicalIdentity> {
+        rules
+            .iter()
+            .find(|rule| rule.record_id == record.mount_id)
+            .map(|rule| &rule.identity)
+            .or_else(|| record.physical_identities.first())
+    }
+
+    async fn live_mount_points(system: &Path) -> io::Result<std::collections::HashSet<String>> {
+        #[derive(Deserialize)]
+        struct Mounts {
+            filesystems: Vec<FileSystem>,
+        }
+        #[derive(Deserialize)]
+        struct FileSystem {
+            target: String,
+        }
+
+        let mut cmd = system_command(system, "wsl.exe");
+        cmd.args([
+            "--system", "--exec", "findmnt", "--json", "--list", "--output", "TARGET",
+        ])
+        .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(7), cmd.output())
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "WSL mount inventory timed out")
+            })??;
+        if !output.status.success() {
+            return Err(command_error("read WSL mount inventory", &output));
+        }
+        let mounts: Mounts =
+            serde_json::from_str(&wsl::decode_output(&output.stdout)?).map_err(io::Error::other)?;
+        Ok(mounts.filesystems.into_iter().map(|fs| fs.target).collect())
+    }
+
+    fn named_state(
+        record: &MountedDiskRecord,
+        points: &std::collections::HashSet<String>,
+    ) -> &'static str {
+        if remembered_mount_name(&record.mount_point).is_none() {
+            return "unknown";
+        }
+        if points.contains(&record.mount_point) {
+            "mount-point-in-use"
+        } else {
+            "missing"
+        }
+    }
+
+    async fn remembered_list() -> io::Result<Value> {
+        let config = MountDiskConfig::read()?;
+        let rules = wsl::global_physical_rules()?;
+        let needs_blocks = config
+            .mounted_disks
+            .iter()
+            .any(|record| record.is_bare && preferred_identity(record, &rules).is_some());
+        let needs_mounts = config.mounted_disks.iter().any(|record| !record.is_bare);
+        let (blocks, mounts) = tokio::join!(
+            async {
+                if needs_blocks {
+                    wsl::startup_block_inventory().await.map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+            async {
+                if needs_mounts {
+                    live_mount_points(&system_dir()?).await.map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+        );
+        let records: Vec<_> = config
+            .mounted_disks
+            .iter()
+            .map(|record| {
+                let (state, detail) = if !record.is_bare {
+                    match &mounts {
+                        Ok(Some(points)) => (named_state(record, points), None),
+                        Ok(None) => ("unknown", None),
+                        Err(error) => ("unknown", Some(error.to_string())),
+                    }
+                } else if let Some(identity) = preferred_identity(record, &rules) {
+                    match &blocks {
+                        Ok(Some(stdout)) => match startup::verify_physical(stdout, identity) {
+                            Ok(probe) => (probe.status(), None),
+                            Err(error) => ("unknown", Some(error.to_string())),
+                        },
+                        Ok(None) => ("unknown", None),
+                        Err(error) => ("unknown", Some(error.to_string())),
+                    }
+                } else {
+                    (
+                        "unknown",
+                        Some("no stored physical identity for this bare disk".into()),
+                    )
+                };
+                json!({"record":record, "live_status":state, "detail":detail})
+            })
+            .collect();
+        Ok(json!({"kind":"remembered-disks","disks":records}))
+    }
+
+    async fn restore(id: &str) -> io::Result<Value> {
+        let record = MountDiskConfig::read()?.record(id)?.clone();
+        if record.is_bare && record.disk_type == "physical" {
+            let rules = wsl::global_physical_rules()?;
+            let identity = preferred_identity(&record, &rules).ok_or_else(|| {
+                invalid("no stable physical identity; attach and remember this disk explicitly")
+            })?;
+            wsl::ensure_explicit_physical(&identity.partuuid, &identity.uuid, &identity.filesystem)
+                .await?;
+        } else if record.disk_type == "vhd" {
+            let spec = remembered_vhd_spec(&record)?;
+            let system = system_dir()?;
+            let target = checked_target(&system, spec.target.clone()).await?;
+            if !record.is_bare {
+                let points = live_mount_points(&system).await?;
+                if named_state(&record, &points) != "missing" {
+                    return Err(invalid(
+                        "the remembered mount point is in use or is invalid",
+                    ));
+                }
+            }
+            let args = mount_args(&MountSpec { target, ..spec })?;
+            run_wsl(&system, &args, "restore remembered WSL disk").await?;
+        } else {
+            return Err(invalid(
+                "cannot safely restore this physical filesystem mount from a disk number",
+            ));
+        }
+        let history = MountDiskConfig::edit(|config| {
+            let Some(current) = config
+                .mounted_disks
+                .iter_mut()
+                .find(|current| **current == record)
+            else {
+                return Ok(((), false));
+            };
+            let changed = !current.is_mounted;
+            current.is_mounted = true;
+            Ok(((), changed))
+        });
+        Ok(json!({
+            "kind":"remembered-disk-restored",
+            "record_id":id,
+            "history_error":history.err().map(|error| error.to_string()),
+        }))
+    }
+
+    async fn remember_physical(number: u32) -> io::Result<Value> {
+        let (_, identities) = startup_physical_choices(number).await?;
+        let disk_path = path_arg(&DiskTarget::Physical(number))?
+            .to_string_lossy()
+            .into_owned();
+        let record = MountDiskConfig::edit(|config| {
+            let mut matches = config
+                .mounted_disks
+                .iter_mut()
+                .filter(|record| record.disk_path.eq_ignore_ascii_case(&disk_path));
+            if let Some(record) = matches.next() {
+                if matches.next().is_some() || record_physical_number(record)? != number {
+                    return Err(invalid(
+                        "existing disk record is ambiguous or is not a bare attachment",
+                    ));
+                }
+                let rules = wsl::global_physical_rules()?;
+                if let Some(rule) = rules.iter().find(|rule| rule.record_id == record.mount_id) {
+                    exact_identity(&identities, &rule.identity)?;
+                }
+                record.physical_identities = identities;
+                record.is_mounted = true;
+                return Ok((record.clone(), true));
+            }
+            let record = MountedDiskRecord {
+                mount_id: format!("phys_{:x}", md5::compute(disk_path.as_bytes())),
+                disk_path,
+                disk_type: "physical".into(),
+                mount_point: "/mnt/wsl (bare)".into(),
+                mount_time: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                is_bare: true,
+                is_mounted: true,
+                partition: None,
+                filesystem: None,
+                mount_options: None,
+                name: None,
+                physical_identities: identities,
+            };
+            if config
+                .mounted_disks
+                .iter()
+                .any(|other| other.mount_id == record.mount_id)
+            {
+                return Err(invalid("disk record ID is already in use"));
+            }
+            config.mounted_disks.push(record.clone());
+            Ok((record, true))
+        })?
+        .1;
+        Ok(json!({"kind":"remembered-disk","record":record}))
+    }
+
+    async fn verify_required(id: Option<&str>) -> io::Result<Value> {
+        let rules = wsl::global_physical_rules()?;
+        let selected = startup::select_rules(&rules, id)?;
+        let results = if selected.is_empty() {
+            Vec::new()
+        } else {
+            let stdout = wsl::startup_block_inventory().await?;
+            startup::verify_rules(&stdout, &selected)?
+        };
+        let ready = results
+            .iter()
+            .all(|(_, probe)| *probe == startup::Probe::Ready);
+        let results: Vec<_> = results
+            .into_iter()
+            .map(|(rule, probe)| json!({"rule":rule,"status":probe.status()}))
+            .collect();
+        Ok(json!({"kind":"required-disk-verification","ready":ready,"results":results}))
+    }
+
     pub async fn execute(command: DiskCommand) -> io::Result<Value> {
-        let system = system_dir()?;
         match command {
+            DiskCommand::DiscoverPhysical(number) => {
+                let (label, partitions) = startup_physical_choices(number).await?;
+                Ok(
+                    json!({"kind":"physical-disk-discovery","index":number,"disk_label":label,"partitions":partitions}),
+                )
+            }
+            DiskCommand::RequiredList => {
+                Ok(json!({"kind":"required-disks","rules":wsl::global_physical_rules()?}))
+            }
+            DiskCommand::RequiredSet {
+                record_id,
+                partuuid,
+                filesystem_uuid,
+                filesystem,
+            } => {
+                startup::Mount::explicit_physical(&partuuid, &filesystem_uuid, &filesystem)?;
+                let config = MountDiskConfig::read()?;
+                let number = record_physical_number(config.record(&record_id)?)?;
+                let (disk_label, choices) = startup_physical_choices(number).await?;
+                let identity = exact_identity(
+                    &choices,
+                    &PhysicalIdentity {
+                        partuuid,
+                        uuid: filesystem_uuid,
+                        filesystem,
+                    },
+                )?;
+                let rule = GlobalPhysical {
+                    record_id,
+                    disk_label,
+                    identity,
+                };
+                save_required_physical(rule.clone(), number)?;
+                Ok(json!({"kind":"required-disk-set","rule":rule}))
+            }
+            DiskCommand::RequiredClear(id) => {
+                wsl::set_global_physical_rule(&id, None)?;
+                Ok(json!({"kind":"required-disk-cleared","record_id":id}))
+            }
+            DiskCommand::RequiredVerify(id) => verify_required(id.as_deref()).await,
+            DiskCommand::RememberedList => remembered_list().await,
+            DiskCommand::RememberPhysical(number) => remember_physical(number).await,
+            DiskCommand::Restore(id) => restore(&id).await,
+            DiskCommand::Remove(id) => {
+                let record = forget_remembered_disk(&id)?;
+                Ok(json!({"kind":"remembered-disk-removed","record":record}))
+            }
             DiskCommand::List => {
+                let system = system_dir()?;
                 let mut disks: Vec<PhysicalDisk> = inventory(&system, DISK_INVENTORY).await?;
                 disks.sort_unstable_by_key(|disk| disk.number);
                 Ok(
@@ -619,6 +1037,7 @@ Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $rows -Compress
             DiskCommand::Mount(mut spec) => {
                 // Reject malformed requests before querying users' disk inventory.
                 mount_args(&spec)?;
+                let system = system_dir()?;
                 spec.target = checked_target(&system, spec.target).await?;
                 run_wsl(&system, &mount_args(&spec)?, "WSL disk mount").await?;
                 Ok(json!({
@@ -649,6 +1068,7 @@ Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $rows -Compress
             }
             DiskCommand::Unmount(target) => {
                 unmount_args(&target)?;
+                let system = system_dir()?;
                 let target = checked_target(&system, target).await?;
                 run_wsl(&system, &unmount_args(&target)?, "WSL disk unmount").await?;
                 Ok(json!({"kind":"unmounted","target":path_arg(&target)?.to_string_lossy()}))
@@ -660,6 +1080,58 @@ Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $rows -Compress
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_selection_matches_the_complete_observed_identity() -> io::Result<()> {
+        let observed = PhysicalIdentity {
+            partuuid: "40112120-c498-43c1-bb1b-e08cffe76a87".into(),
+            uuid: "c47761e7-f52d-42f6-835c-3a0bd5dd4bbf".into(),
+            filesystem: "ext4".into(),
+        };
+        let choices = [observed.clone()];
+        let mut requested = PhysicalIdentity {
+            partuuid: observed.partuuid.to_ascii_uppercase(),
+            uuid: observed.uuid.to_ascii_uppercase(),
+            ..observed.clone()
+        };
+        assert_eq!(exact_identity(&choices, &requested)?, observed);
+        requested.filesystem = "xfs".into();
+        assert!(exact_identity(&choices, &requested).is_err());
+        assert_eq!(physical_number(r"\\.\physicaldrive12"), Some(12));
+        assert_eq!(physical_number(r"\\.\PHYSICALDRIVE+12"), None);
+        assert_eq!(physical_number("--unmount"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn remembered_vhd_uses_checked_mount_point_and_ignores_legacy_bare_flags() -> io::Result<()> {
+        let mut record: MountedDiskRecord = toml::from_str(
+            r#"
+mount-id = "vhd_example"
+disk-path = 'C:\\Disk Images\\Demo.vhdx'
+disk-type = "vhd"
+mount-point = "/mnt/wsl/demo"
+mount-time = "2026-01-01 00:00"
+is-bare = false
+partition = "1"
+filesystem = "ext4"
+"#,
+        )
+        .map_err(io::Error::other)?;
+        let spec = remembered_vhd_spec(&record)?;
+        assert_eq!(spec.name.as_deref(), Some("demo"));
+        assert_eq!(spec.partition, Some(1));
+        assert_eq!(spec.filesystem.as_deref(), Some("ext4"));
+        record.mount_point = "/mnt/wsl/../wrong".into();
+        assert!(remembered_vhd_spec(&record).is_err());
+        record.is_bare = true;
+        let spec = remembered_vhd_spec(&record)?;
+        assert!(spec.bare);
+        assert!(spec.name.is_none());
+        assert!(spec.partition.is_none());
+        assert!(spec.filesystem.is_none());
+        Ok(())
+    }
 
     fn data_mount(target: DiskTarget) -> MountSpec {
         MountSpec {

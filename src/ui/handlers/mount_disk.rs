@@ -17,7 +17,7 @@ use crate::wsl::ops::lifecycle::{shutdown_wsl, start_distro};
 use crate::wsl::ops::info::{list_running_distros, get_default_distro_name};
 
 use wsl_pilot::pilot::{
-    disk_cli::startup_physical_choices,
+    disk_cli::{forget_remembered_path, save_required_physical, startup_physical_choices},
     wsl::{GlobalPhysical, PhysicalIdentity, global_physical_rules, set_global_physical_rule},
 };
 
@@ -110,6 +110,7 @@ pub fn refresh_mounted_disks(app_handle: slint::Weak<AppWindow>, app_state: Arc<
             }
         }
 
+        let mut observations = Vec::new();
         // 4. Check actual mount state
         if let Some(distro) = running_distros.first() {
             for record in cfg.mounted_disks.iter_mut() {
@@ -129,13 +130,13 @@ pub fn refresh_mounted_disks(app_handle: slint::Weak<AppWindow>, app_state: Arc<
                         if is_actually_mounted { "mounted" } else { "unmounted" },
                         if record.is_mounted { "mounted" } else { "unmounted" },
                     );
-                    record.is_mounted = is_actually_mounted;
+                    observations.push((record.clone(), is_actually_mounted));
                 }
             }
         }
 
         // 5. Save updated config
-        let _ = cfg.save();
+        cfg.update_observations(&observations);
 
         // 6. Render UI (sorted by mount_id ascending)
         let rules = global_physical_rules().unwrap_or_default();
@@ -588,16 +589,10 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
                     if label != chosen.disk_label || !choices.contains(&identity) {
                         return Err(std::io::Error::other("disk identity changed; select the disk again"));
                     }
-                    let cfg = MountDiskConfig::load();
-                    let mut matches = cfg.mounted_disks.iter().filter(|d| {
-                        d.mount_id == chosen.record_id && d.is_bare && d.disk_type == "physical"
-                    });
-                    let same = matches.next().is_some_and(|d| physical_number(&d.disk_path) == Some(chosen.number))
-                        && matches.next().is_none();
-                    if !same { return Err(std::io::Error::other("mount record changed; select it again")); }
-                    set_global_physical_rule(&chosen.record_id, Some(GlobalPhysical {
-                        record_id: chosen.record_id.clone(), disk_label: label, identity,
-                    }))
+                    save_required_physical(
+                        GlobalPhysical { record_id: chosen.record_id, disk_label: label, identity },
+                        chosen.number,
+                    )
                 }.await;
                 let Some(ui) = ah.upgrade() else { return; };
                 ui.set_startup_physical_busy(false);
@@ -642,7 +637,7 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
         }).unwrap();
     });
 
-    // Delete from Card List (unmount + remove from config permanently)
+    // Forget a disk record from the card list
     let ah = app_handle.clone();
     let as_ptr = app_state.clone();
     app.on_mount_disk_delete_from_list(move |disk_path| {
@@ -650,24 +645,10 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
         let as_ptr = as_ptr.clone();
         let path = disk_path.to_string();
         slint::spawn_local(async move {
-            let cfg = MountDiskConfig::load();
-            let is_physical = cfg.mounted_disks.iter().any(|item| {
-                (item.disk_path == path || item.mount_id == path) && item.disk_type == "physical"
-            });
-
-            match global_physical_rules() {
-                Ok(rules) if rules.iter().any(|r| cfg.mounted_disks.iter().any(|entry|
-                    entry.mount_id == r.record_id && (entry.disk_path == path || entry.mount_id == path))) => {
-                    show_startup_error(ah.clone(), i18n::t("mount_disk.startup_remove_first"));
-                    return;
-                }
-                Err(error) => { show_startup_error(ah.clone(), error); return; }
-                Ok(_) => {}
+            if let Err(error) = forget_remembered_path(&path) {
+                show_startup_error(ah.clone(), error);
+                return;
             }
-            let _ = execute_unmount(&path, is_physical);
-            let mut cfg = MountDiskConfig::load();
-            cfg.remove(&path);
-            show_toast(ah.clone(), i18n::t("mount_disk.unmount_success"));
             refresh_mounted_disks(ah.clone(), as_ptr.clone());
         }).unwrap();
     });

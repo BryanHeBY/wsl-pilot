@@ -76,6 +76,7 @@ pub async fn mount_vhd_disk(params: MountParams) -> Result<MountedDiskRecord, St
             filesystem: params.filesystem.clone(),
             mount_options: params.mount_options.clone(),
             name: params.name.clone(),
+            physical_identities: Vec::new(),
         };
 
         let mut cfg = MountDiskConfig::load();

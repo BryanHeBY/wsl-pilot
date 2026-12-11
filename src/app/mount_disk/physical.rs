@@ -114,6 +114,7 @@ pub async fn mount_physical_disk(params: MountParams) -> Result<MountedDiskRecor
             filesystem: params.filesystem.clone(),
             mount_options: params.mount_options.clone(),
             name: params.name.clone(),
+            physical_identities: Vec::new(),
         };
 
         let mut cfg = MountDiskConfig::load();

@@ -99,11 +99,6 @@ pub(crate) fn write_global(
     record_id: &str,
     replacement: Option<GlobalPhysical>,
 ) -> io::Result<()> {
-    use std::io::Write;
-    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = WRITER
-        .lock()
-        .map_err(|_| io::Error::other("global disk policy lock failed"))?;
     if !token(record_id)
         || replacement
             .as_ref()
@@ -111,6 +106,7 @@ pub(crate) fn write_global(
     {
         return Err(invalid_global("invalid disk record identity"));
     }
+    let _lock = super::disk_cli::mount_profile::lock_file(path)?;
     let mut disk = read_global(path)?;
     if let Some(existing) = disk.iter().position(|e| e.record_id == record_id) {
         disk.remove(existing);
@@ -119,17 +115,8 @@ pub(crate) fn write_global(
     }
     disk.extend(replacement);
     validate_global(&disk)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid_global("missing profile directory"))?;
-    std::fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
     let bytes = toml::to_string_pretty(&GlobalPolicy { disk }).map_err(io::Error::other)?;
-    file.write_all(bytes.as_bytes())?;
-    file.flush()?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    super::disk_cli::mount_profile::write_atomic(path, bytes.as_bytes())
 }
 
 pub(super) fn for_version(
@@ -295,6 +282,57 @@ pub(super) enum Probe {
     Missing,
     Ready,
     Wrong,
+}
+
+impl Probe {
+    pub(super) fn status(&self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Missing => "missing",
+            Self::Wrong => "wrong-identity",
+        }
+    }
+}
+
+pub(super) fn select_rules<'a>(
+    rules: &'a [GlobalPhysical],
+    id: Option<&str>,
+) -> io::Result<Vec<&'a GlobalPhysical>> {
+    match id {
+        None => Ok(rules.iter().collect()),
+        Some(id) => rules
+            .iter()
+            .find(|rule| rule.record_id == id)
+            .map(|rule| vec![rule])
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "required disk rule was not found")
+            }),
+    }
+}
+
+pub(super) fn verify_rules<'a>(
+    stdout: &str,
+    rules: &[&'a GlobalPhysical],
+) -> io::Result<Vec<(&'a GlobalPhysical, Probe)>> {
+    let inventory = read_block_inventory(stdout)?;
+    Ok(rules
+        .iter()
+        .map(|&rule| (rule, probe_identity(&inventory, &rule.identity)))
+        .collect())
+}
+
+pub(super) fn verify_physical(stdout: &str, identity: &PhysicalIdentity) -> io::Result<Probe> {
+    Mount::explicit_physical(&identity.partuuid, &identity.uuid, &identity.filesystem)?;
+    Ok(probe_identity(&read_block_inventory(stdout)?, identity))
+}
+
+fn probe_identity(inventory: &BlockInventory, identity: &PhysicalIdentity) -> Probe {
+    physical_probe_result_in(
+        inventory,
+        &identity.partuuid,
+        &identity.uuid,
+        &identity.filesystem,
+    )
 }
 
 pub(super) fn probe_result(
@@ -755,6 +793,47 @@ mod tests {
                 filesystem: "btrfs".into(),
             },
         }
+    }
+
+    #[test]
+    fn required_verification_reports_each_identity_and_rejects_unreliable_snapshots()
+    -> io::Result<()> {
+        let ready = shared_disk("ready");
+        let mut missing = shared_disk("missing");
+        missing.identity.partuuid = "40112120-c498-43c1-bb1b-e08cffe76a87".into();
+        missing.identity.uuid = "c47761e7-f52d-42f6-835c-3a0bd5dd4bbf".into();
+        let mut wrong = shared_disk("wrong");
+        wrong.identity.partuuid = "29eb16ea-7c03-4ca7-847e-e17d2f073909".into();
+        wrong.identity.uuid = "c3cf0565-8371-475c-93dd-15fb3bacc897".into();
+        let rules = [ready.clone(), missing, wrong.clone()];
+        let snapshot = serde_json::json!({"blockdevices":[
+            {"name":"/dev/sda1", "partuuid":ready.identity.partuuid,
+             "uuid":ready.identity.uuid,"fstype":ready.identity.filesystem},
+            {"name":"/dev/sdb1", "partuuid":wrong.identity.partuuid,
+             "uuid":wrong.identity.uuid,"fstype":"xfs"},
+        ]})
+        .to_string();
+
+        let selected = select_rules(&rules, None)?;
+        let verified = verify_rules(&snapshot, &selected)?;
+        assert_eq!(
+            verified
+                .iter()
+                .map(|(_, probe)| probe.status())
+                .collect::<Vec<_>>(),
+            ["ready", "missing", "wrong-identity"],
+        );
+        assert_eq!(select_rules(&rules, Some("ready"))?, [&rules[0]]);
+        assert_eq!(
+            select_rules(&rules, Some("unknown")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            verify_rules("not JSON", &selected).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(verify_rules(r#"{"blockdevices":[]}"#, &selected).is_err());
+        Ok(())
     }
 
     #[test]
