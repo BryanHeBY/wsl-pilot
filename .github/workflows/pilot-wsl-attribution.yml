@@ -1,0 +1,37 @@
+name: WSL Pilot stop attribution
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pilot-wsl-attribution.yml'
+      - 'build/tests/pilot-wsl-attribution.ps1'
+      - 'build/tests/pilot-wsl-attribution-trace.ps1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stop-attribution:
+    name: Stop attribution (${{ matrix.mode }})
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [CliOnly, GuiOpen]
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build debug executables
+        run: cargo build --locked --bin wsl-pilot --bin wsl-pilot-gui
+      - name: Trace activity during a disposable WSL stop
+        shell: powershell
+        env:
+          PILOT_ATTRIBUTION_MODE: ${{ matrix.mode }}
+        run: |
+          .\build\tests\pilot-wsl-attribution.ps1 -Cli target/debug/wsl-pilot.exe -Gui target/debug/wsl-pilot-gui.exe -Mode $env:PILOT_ATTRIBUTION_MODE
