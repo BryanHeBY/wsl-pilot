@@ -39,6 +39,27 @@ without detaching the disk. Pilot does not grant elevation or install a privileg
 when changing this setting. On machines that need an administrative pre-attach, run the
 mount-only helper below for the same Windows user login session.
 
+The CLI uses the same saved disk records and startup rule as the GUI. Use
+`disk discover-physical INDEX --json` to inspect the partitions of a bare disk already
+attached to WSL. `disk remember-physical INDEX --json` saves that attachment in disk
+history. Use the returned record ID and the exact partition identity for `disk required set`.
+
+```powershell
+wsl-pilot disk remembered --json
+wsl-pilot disk required list --json
+wsl-pilot disk required set RECORD-ID PARTUUID UUID FSTYPE --json
+wsl-pilot disk required verify RECORD-ID --json
+wsl-pilot disk required clear RECORD-ID --json
+```
+
+`verify` without a record ID checks all requirements. It reads the current attachment
+and filesystem identity without attaching or detaching a disk. Read `ready` and each
+rule's `status` in its JSON output. A completed check can report a missing disk or an
+identity mismatch. Clearing a requirement changes the next startup check and leaves
+the current attachment in use.
+Live disk queries can start the WSL system distribution to read mount or block
+inventory. `required list` and verification of an empty rule set only read the profile.
+
 Create `startup-mounts.toml` in the same Windows profile directory as
 `instances.toml` (normally `%USERPROFILE%\.wsl-pilot`, or the existing
 `%USERPROFILE%\.wsldashboard` profile). Mark only disks that are required.
@@ -240,7 +261,11 @@ progress. Only native success means complete. `--json` keeps a single final
 response; `watch DISTRO --json` streams status including available
 `compact_percent` and `compact_failed`.
 
-`disk list` gives Windows physical-disk inventory, not live WSL mount status.
+`disk list` gives Windows physical-disk inventory. Use `disk remembered --json`
+to inspect saved disks and their observed WSL attachment state. `disk restore RECORD-ID`
+uses the saved mount parameters for one record. `disk remove RECORD-ID` removes a
+specific saved record without detaching it. Clear any startup requirement on the
+record first. An attachment state of `unknown` means Pilot could not verify it.
 Mount and unmount operate on explicit `physical INDEX` or `vhd PATH` targets
 and use the Windows account's current privileges. Run from an elevated terminal
 when WSL requires it. Physical indices can change: check the listed disk
@@ -251,13 +276,44 @@ filesystem-specific mount options (not generic `ro`/`rw`). The CLI never
 falls back to a global unmount or WSL shutdown, and manual disk operations
 do not write `startup-mounts.toml`.
 
-The CLI also supports `distro list`, `distro show DISTRO`, and
-`distro set-default DISTRO`. `distro export DISTRO FILE --vhd` takes a
-read-only copy of a stopped WSL 2 distro's VHDX and refuses to replace an
-existing file. The CLI does not use WSL's export service (which can terminate
-an instance), so tar export is not exposed. `distro import` supports tar
-archives and VHDX into a new distribution name and installation directory.
-Run `wsl-pilot --help` for argument order and options.
+`distro list`, `distro show DISTRO` and `distro set-default DISTRO` work with
+registered distributions. `distro install NAME` uses the WSL catalog and keeps
+the new instance stopped. `distro import` takes a tar archive or VHDX and a new
+distribution name and installation directory. `distro export DISTRO FILE --vhd`
+takes a read-only copy of a stopped WSL 2 distro's VHDX into a new file, and
+`distro clone SOURCE NEW-NAME INSTALL-DIR` uses the stopped WSL 2 source image.
+Native WSL tar export can terminate the source, so Pilot exposes the guarded
+VHDX export. `distro move` takes a new or empty local destination and requires a
+stopped WSL 2 distro. `distro unregister DISTRO --yes` permanently removes that one
+distribution. `shutdown --yes` explicitly stops the WSL environment.
+
+`distro settings DISTRO show` reads Pilot's saved instance settings. `set FILE` applies
+a partial TOML update with `terminal-dir`, `vscode-dir`, `distro-notes`, `startup-script`
+or `terminal-proxy`. Use `keepalive` and `login-startup` for the lifecycle preferences.
+`distro config DISTRO show --start` reads `/etc/wsl.conf`, and `set FILE --start`
+writes it for the next normal start. `--start` authorizes a Pilot-managed start if the
+guest is stopped. Saving leaves a running guest in place.
+
+The console client uses the same settings and Windows integrations as the GUI.
+
+- `network interfaces` lists host interfaces. `network ports list` shows saved rules
+  and active Windows listeners. `ports add` saves a rule, `ports apply` takes an explicit
+  destination IPv4 address, and `ports remove` removes the selected rule and its listener.
+  `network proxy set` and `network proxy clear` edit Pilot's saved proxy preference.
+- `usb list`, `bind`, `unbind`, `attach` and `detach` use the GUI's `usbipd-win` integration.
+  Attach names a running distro. `usb config list` and `usb config set` manage Pilot's saved
+  boot-attach, auto-attach and force-bind preferences.
+- `scheduler list`, `validate`, `create`, `update`, `enable`, `disable`, `run` and `delete`
+  manage Pilot's scheduled tasks.
+- `update check` checks the configured update channel or an explicit `stable` or `beta`.
+  `update download` downloads the installer for manual execution.
+- `shortcut set toggle-window Ctrl+Alt+W` saves a toggle shortcut. `terminal:DISTRO`
+  chooses a distro terminal. Use `shortcut list` or `clear` to inspect or remove a binding.
+- `settings show` lists supported GUI preferences. `settings set dark-mode true`
+  saves a preference for the next GUI load.
+
+Run `wsl-pilot --help` for argument order. Append `--json` as the last argument for
+machine-readable stdout. Errors use a nonzero exit status.
 
 ## Community and upstream
 

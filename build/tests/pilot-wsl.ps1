@@ -95,10 +95,11 @@ try {
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $tar).Hash -ne 'c1e67ef7b17a6300e136118bd1dc04725009cb376c1aad10abcf8cd453628d58') {
         throw 'Ubuntu Base digest mismatch.'
     }
-    $null = New-Item -ItemType Directory -Path $distroRoot
-    & wsl.exe --import $distro $distroRoot $tar --version 1
-    if ($LASTEXITCODE -ne 0) { throw 'WSL import failed.' }
     $imported = $true
+    $importReply = & $cliPath distro import $distro $distroRoot $tar --version 1 --json
+    if ($LASTEXITCODE -ne 0 -or ($importReply | ConvertFrom-Json).kind -ne 'distro-imported') {
+        throw "Installed CLI import failed: $importReply"
+    }
 
     $manual = Start-Process -FilePath wsl.exe -ArgumentList "--distribution $distro --exec sleep 300" -WindowStyle Hidden -PassThru
     Wait-For 'manual WSL start with read-only status' {
@@ -120,6 +121,36 @@ try {
         throw 'Opening the GUI registered the background login task.'
     }
     Wait-For 'the running distribution in the GUI' { (Find-GuiLabel 'Running') -and (Find-GuiLabel 'Off') }
+
+    $settingsWrite = & $cliPath settings set dark-mode true --json
+    if ($LASTEXITCODE -ne 0 -or ($settingsWrite | ConvertFrom-Json).value -ne $true) {
+        throw "Could not save a GUI preference from the installed CLI: $settingsWrite"
+    }
+    $settingsRead = & $cliPath settings show --json
+    if ($LASTEXITCODE -ne 0 -or ($settingsRead | ConvertFrom-Json).settings.'dark-mode' -ne $true) {
+        throw "The installed CLI could not read back the saved preference: $settingsRead"
+    }
+    $distroSettings = Join-Path $root 'instance-settings.toml'
+    'distro-notes = "CLI native smoke"' | Set-Content -LiteralPath $distroSettings -Encoding ASCII
+    $instanceWrite = & $cliPath distro settings $distro set $distroSettings --json
+    if ($LASTEXITCODE -ne 0 -or ($instanceWrite | ConvertFrom-Json).settings.'distro-notes' -ne 'CLI native smoke') {
+        throw "Could not save Pilot settings for the fixture: $instanceWrite"
+    }
+    $instanceRead = & $cliPath distro settings $distro show --json
+    if ($LASTEXITCODE -ne 0 -or ($instanceRead | ConvertFrom-Json).settings.'distro-notes' -ne 'CLI native smoke') {
+        throw "Could not read back Pilot settings for the fixture: $instanceRead"
+    }
+    $guestConfig = Join-Path $root 'wsl.conf'
+    "[network]`ngenerateHosts = true" | Set-Content -LiteralPath $guestConfig -Encoding ASCII
+    $configWrite = & $cliPath distro config $distro set $guestConfig --start --json
+    if ($LASTEXITCODE -ne 0 -or !(($configWrite | ConvertFrom-Json).file_exists)) {
+        throw "Could not write the fixture's guest configuration: $configWrite"
+    }
+    $configRead = & $cliPath distro config $distro show --start --json
+    $manual.Refresh()
+    if ($LASTEXITCODE -ne 0 -or ($configRead | ConvertFrom-Json).contents -notmatch 'generateHosts = true' -or $manual.HasExited) {
+        throw "Guest configuration was lost or saving restarted WSL: $configRead"
+    }
 
     & $cliPath keepalive $distro enable --json
     if ($LASTEXITCODE -ne 0) { throw 'Could not enable keepalive.' }
@@ -172,6 +203,10 @@ try {
     Wait-For 'the stopped instance and waiting state in the GUI' {
         (Find-GuiLabel 'Stopped') -and (Find-GuiLabel 'Waiting for the distribution to start')
     }
+    $unapprovedConfig = Start-Process -FilePath $cliPath -ArgumentList "distro config $distro show --json" -Wait -PassThru -RedirectStandardError (Join-Path $root 'config-no-start.stderr')
+    if ($unapprovedConfig.ExitCode -eq 0 -or (Read-PilotStatus).actual -ne 'stopped') {
+        throw 'Guest configuration access without --start changed the fixture state.'
+    }
 
     # Prove the native fixture's runtime generation independently of Pilot.
     # An intentionally absent shared WSL 2 disk must not block managed WSL 1 Start.
@@ -197,10 +232,36 @@ partuuid = "fbb51a62-b931-4342-9fdc-3dee132b3491"
 uuid = "0d310417-d35b-4877-927c-91be06bf128d"
 filesystem = "btrfs"
 '@ | Set-Content -LiteralPath (Join-Path $settingsRoot 'startup-physical.toml') -Encoding ASCII
+    $rulesReply = & $cliPath disk required list --json
+    if ($LASTEXITCODE -ne 0 -or ($rulesReply | ConvertFrom-Json).rules[0].record_id -ne 'ci-missing-disk') {
+        throw "Could not list the fixture's startup rule: $rulesReply"
+    }
     $answer = & $cliPath start $distro --json
     if ($LASTEXITCODE -ne 0 -or ($answer | ConvertFrom-Json).status.actual -ne 'running') {
         throw "WSL 1 was blocked by a shared WSL 2 startup disk: $answer"
     }
+    Wait-For 'keepalive readiness before explicit shutdown' { (Read-PilotStatus).keepalive -eq 'running' }
+    $shutdownReply = & $cliPath shutdown --yes --json
+    if ($LASTEXITCODE -ne 0 -or ($shutdownReply | ConvertFrom-Json).kind -ne 'wsl-shutdown') {
+        throw "WSL shutdown failed: $shutdownReply"
+    }
+    $shutdownObserveUntil = [DateTime]::UtcNow.AddSeconds(8)
+    Wait-For 'the fixture to stay stopped after shutdown' {
+        $status = Read-PilotStatus
+        if ($status.actual -eq 'running' -or $status.keepalive -in @('starting', 'running', 'retrying')) {
+            throw "Keepalive rearmed after explicit shutdown: $($status | ConvertTo-Json -Compress)"
+        }
+        [DateTime]::UtcNow -ge $shutdownObserveUntil -and $status.actual -eq 'stopped' -and $status.keepalive -eq 'waiting'
+    }
+    $clearReply = & $cliPath disk required clear ci-missing-disk --json
+    if ($LASTEXITCODE -ne 0 -or ($clearReply | ConvertFrom-Json).record_id -ne 'ci-missing-disk') {
+        throw "Could not clear the fixture's startup rule: $clearReply"
+    }
+    $unregisterReply = & $cliPath distro unregister $distro --yes --json
+    if ($LASTEXITCODE -ne 0 -or ($unregisterReply | ConvertFrom-Json).kind -ne 'distro-unregistered') {
+        throw "Could not unregister the disposable fixture through the installed CLI: $unregisterReply"
+    }
+    $imported = $false
 } finally {
     if ($guiProcess -and !$guiProcess.HasExited) { Stop-Process -Id $guiProcess.Id }
     Get-CimInstance Win32_Process -Filter "Name = 'wsl-pilot-gui.exe'" |

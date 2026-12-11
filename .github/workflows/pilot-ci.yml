@@ -15,6 +15,7 @@ on:
       - 'src/bin/**'
       - 'src/lib.rs'
       - 'src/profile.rs'
+      - 'src/profile/**'
       - 'src/main.rs'
       - 'src/app/cli.rs'
       - 'Cargo.toml'
@@ -27,6 +28,10 @@ on:
       - 'src/ui/**'
       - 'src/wsl/**'
       - 'src/app/**'
+      - 'src/config/**'
+      - 'src/network/**'
+      - 'src/shortcut/**'
+      - 'src/usb/**'
       - 'assets/i18n/**'
       - 'assets/logo/**'
       - 'assets/setup/**'
@@ -41,6 +46,7 @@ on:
       - 'src/bin/**'
       - 'src/lib.rs'
       - 'src/profile.rs'
+      - 'src/profile/**'
       - 'src/main.rs'
       - 'src/app/cli.rs'
       - 'Cargo.toml'
@@ -53,6 +59,10 @@ on:
       - 'src/ui/**'
       - 'src/wsl/**'
       - 'src/app/**'
+      - 'src/config/**'
+      - 'src/network/**'
+      - 'src/shortcut/**'
+      - 'src/usb/**'
       - 'assets/i18n/**'
       - 'assets/logo/**'
       - 'assets/setup/**'
@@ -84,8 +94,8 @@ jobs:
       - name: Check Pilot formatting
         shell: pwsh
         run: |
-          $pilot = (Get-ChildItem src/pilot -Filter '*.rs').FullName
-          rustfmt --edition 2024 --check --config skip_children=true src/pilot.rs src/bin/wsl-pilot.rs @pilot
+          $modules = (Get-ChildItem src/pilot,src/profile,src/app/integration_cli -Filter '*.rs').FullName
+          rustfmt --edition 2024 --check --config skip_children=true src/pilot.rs src/profile.rs src/bin/wsl-pilot.rs src/bin/wsl-pilot/args.rs src/app/integration_cli.rs src/config/persist.rs @modules
       - name: Lint
         run: cargo clippy --locked --all-targets
       - name: Test actor, controller and Windows IPC
@@ -93,9 +103,31 @@ jobs:
       - name: Link canonical executables and legacy launcher
         run: cargo build --locked --bins
       - name: Console entry point smoke test
+        shell: pwsh
         run: |
-          .\target\debug\wsl-pilot.exe --help
+          $cli = '.\target\debug\wsl-pilot.exe'
+          & $cli --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $checks = @(
+            @{ Arguments = @('disk','required','list','--json'); Kind = 'required-disks' }
+            @{ Arguments = @('disk','required','verify','--json'); Kind = 'required-disk-verification' }
+            @{ Arguments = @('settings','show','--json') }
+            @{ Arguments = @('network','ports','list','--json') }
+            @{ Arguments = @('usb','config','list','--json') }
+            @{ Arguments = @('scheduler','validate','17 9 * * 1','--json') }
+          )
+          foreach ($check in $checks) {
+            $command = $check.Arguments
+            $result = & $cli @command
+            if ($LASTEXITCODE -ne 0 -or -not $result) { throw "CLI command failed: $command" }
+            $document = ConvertFrom-Json -InputObject ($result -join "`n") -ErrorAction Stop
+            if ($check.Kind -and $document.kind -ne $check.Kind) { throw "Unexpected response for: $command" }
+          }
+          & $cli disk required clear --all --json 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'A bulk requirement clear was accepted' }
+          & $cli distro unregister CI-Must-Not-Delete --json 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'Unregister was accepted without explicit confirmation' }
+          exit 0
       - name: Verify real Windows login task registration
         shell: pwsh
         run: |
@@ -170,6 +202,25 @@ jobs:
         run: |
           $installed = Join-Path $env:RUNNER_TEMP 'pilot-package-smoke/WSL Pilot'
           .\build\tests\pilot-wsl.ps1 -Cli (Join-Path $installed 'wsl-pilot.exe') -Gui (Join-Path $installed 'wsl-pilot-gui.exe') -ExpectedVersion $env:PILOT_PACKAGE_VERSION
+      - name: Verify CLI-managed Windows scheduled task
+        shell: pwsh
+        run: |
+          $cli = Join-Path $env:RUNNER_TEMP 'pilot-package-smoke/WSL Pilot/wsl-pilot.exe'
+          $taskName = "Pilot-CI-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $taskPath = '\WSLDashboard\UserTasks\'
+          $command = Join-Path $env:SystemRoot 'System32/cmd.exe'
+          try {
+            $created = & $cli scheduler create $taskName '17 9 * * 1' $command '/d /c exit 0' --json
+            if ($LASTEXITCODE -ne 0 -or ($created | ConvertFrom-Json).id -ne $taskName) { throw 'CLI could not create the fixture task' }
+            $tasks = & $cli scheduler list --json
+            if ($LASTEXITCODE -ne 0 -or !(($tasks | ConvertFrom-Json) | Where-Object task_id -eq $taskName)) { throw 'CLI could not find the fixture task' }
+            & $cli scheduler disable $taskName --json
+            if ($LASTEXITCODE -ne 0 -or (Get-ScheduledTask -TaskPath $taskPath -TaskName $taskName).State -ne 'Disabled') { throw 'CLI could not disable the fixture task' }
+            & $cli scheduler delete $taskName --json
+            if ($LASTEXITCODE -ne 0 -or (Get-ScheduledTask -TaskPath $taskPath -TaskName $taskName -ErrorAction SilentlyContinue)) { throw 'CLI could not remove the fixture task' }
+          } finally {
+            Unregister-ScheduledTask -TaskPath $taskPath -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+          }
       - name: Verify clean WSL Pilot installation
         shell: pwsh
         run: .\build\tests\pilot-package.ps1 -Version $env:PILOT_PACKAGE_VERSION -FreshOnly
