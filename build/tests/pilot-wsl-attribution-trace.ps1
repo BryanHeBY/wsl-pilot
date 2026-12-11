@@ -49,11 +49,13 @@ function ConvertFrom-PilotTraceEvent([System.Xml.XmlElement]$Event) {
     $stamp = $system.SelectSingleNode('./*[local-name()="TimeCreated"]')
     $execution = $system.SelectSingleNode('./*[local-name()="Execution"]')
     if ($null -eq $child -or $null -eq $parent -or !$stamp -or !$fields.ImageFileName) { return $null }
+    $eventProcessId = $null
+    if ($execution) { $eventProcessId = ConvertFrom-PilotProcessId ($execution.GetAttribute('ProcessID')) }
     [pscustomobject]@{
         Utc = [DateTimeOffset]::Parse($stamp.GetAttribute('SystemTime')).UtcDateTime
         ProcessId = $child
         ParentId = $parent
-        EventProcessId = if ($execution) { ConvertFrom-PilotProcessId $execution.GetAttribute('ProcessID') }
+        EventProcessId = $eventProcessId
         Image = [IO.Path]::GetFileName([string]$fields.ImageFileName)
         CommandLine = $fields.CommandLine
         Rundown = $opcode.InnerText -eq '3'

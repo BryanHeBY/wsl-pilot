@@ -27,6 +27,15 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Parse the fixture in Windows PowerShell
+        shell: powershell
+        run: |
+          foreach ($file in Get-ChildItem build/tests/pilot-wsl-attribution*.ps1) {
+            $tokens = $null
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors) { throw ($errors -join [Environment]::NewLine) }
+          }
       - name: Build debug executables
         run: cargo build --locked --bin wsl-pilot --bin wsl-pilot-gui
       - name: Trace activity during a disposable WSL stop
