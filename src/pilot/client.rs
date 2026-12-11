@@ -74,7 +74,7 @@ pub async fn reply(pipe: &mut NamedPipeClient, operation: Operation) -> io::Resu
         read.await?
     } else {
         let limit = match operation {
-            Operation::Restart => 120,
+            Operation::Restart | Operation::Shutdown => 120,
             Operation::Start | Operation::Logon { .. } => 75,
             _ => 45,
         };
@@ -146,6 +146,27 @@ pub fn status(response: Response) -> io::Result<(Status, bool)> {
             keepalive_enabled_by_login,
         } => Ok((status, keepalive_enabled_by_login)),
         Body::Error { code, message } => Err(io::Error::other(format!("{code}: {message}"))),
+        Body::Shutdown => Err(io::Error::other("expected distribution state")),
+    }
+}
+
+pub async fn shutdown() -> io::Result<()> {
+    let request = Request {
+        version: protocol::VERSION,
+        distro: String::new(),
+        operation: Operation::Shutdown,
+    };
+    let mut pipe = match open(&request).await {
+        Ok(pipe) => pipe,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return super::distro_cli::native_shutdown().await;
+        }
+        Err(error) => return Err(error),
+    };
+    match reply(&mut pipe, request.operation).await?.body {
+        Body::Shutdown => Ok(()),
+        Body::Error { code, message } => Err(io::Error::other(format!("{code}: {message}"))),
+        _ => Err(io::Error::other("expected WSL shutdown response")),
     }
 }
 

@@ -7,6 +7,12 @@ pub const HELP: &str = "Usage: wsl-pilot list [--json]
        wsl-pilot {keepalive|login-startup} DISTRO {status|enable|disable} [--json]
        wsl-pilot distro list [--json]
        wsl-pilot distro {show|set-default} DISTRO [--json]
+       wsl-pilot distro install NAME [--json]
+       wsl-pilot distro clone SOURCE NEW-NAME INSTALL-DIR [--json]
+       wsl-pilot distro move DISTRO DESTINATION [--json]
+       wsl-pilot distro unregister DISTRO --yes [--json]
+       wsl-pilot distro config DISTRO {show|set FILE} --start [--json]
+       wsl-pilot distro settings DISTRO {show|set FILE} [--json]
        wsl-pilot distro export DISTRO FILE --vhd [--json]
        wsl-pilot distro import DISTRO INSTALL-DIR FILE [--version {1|2}] [--vhd] [--json]
        wsl-pilot disk list [--json]
@@ -19,6 +25,7 @@ pub const HELP: &str = "Usage: wsl-pilot list [--json]
        wsl-pilot disk ensure-physical PARTUUID UUID FSTYPE [--json]
        wsl-pilot disk mount {physical INDEX|vhd PATH} [--bare | --name NAME --partition N --type FS --options OPTIONS] [--json]
        wsl-pilot disk unmount {physical INDEX|vhd PATH} [--json]
+       wsl-pilot shutdown --yes [--json]
        wsl-pilot daemon run
        wsl-pilot daemon login-task {status|enable|disable}";
 
@@ -68,6 +75,36 @@ pub enum DistroArgs {
     List,
     Detail(String),
     SetDefault(String),
+    Install {
+        name: String,
+    },
+    Clone {
+        source: String,
+        name: String,
+        install: PathBuf,
+    },
+    Move {
+        name: String,
+        destination: PathBuf,
+    },
+    Unregister {
+        name: String,
+    },
+    Shutdown,
+    ConfigShow {
+        name: String,
+    },
+    ConfigSet {
+        name: String,
+        file: PathBuf,
+    },
+    SettingsShow {
+        name: String,
+    },
+    SettingsSet {
+        name: String,
+        file: PathBuf,
+    },
     Export {
         name: String,
         file: PathBuf,
@@ -139,6 +176,41 @@ pub fn distro_command(words: &[&str]) -> io::Result<DistroArgs> {
         ["list"] => Ok(DistroArgs::List),
         ["show", name] => Ok(DistroArgs::Detail(distro(name)?.to_owned())),
         ["set-default", name] => Ok(DistroArgs::SetDefault(distro(name)?.to_owned())),
+        ["install", name] => Ok(DistroArgs::Install {
+            name: distro(name)?.into(),
+        }),
+        ["clone", source, name, install] => Ok(DistroArgs::Clone {
+            source: distro(source)?.into(),
+            name: distro(name)?.into(),
+            install: value(install, "installation directory")?.into(),
+        }),
+        ["move", name, destination] => Ok(DistroArgs::Move {
+            name: distro(name)?.into(),
+            destination: value(destination, "destination directory")?.into(),
+        }),
+        ["unregister", name, "--yes"] => Ok(DistroArgs::Unregister {
+            name: distro(name)?.into(),
+        }),
+        ["unregister", ..] => Err(invalid(
+            "unregister permanently removes the distribution; expected DISTRO --yes",
+        )),
+        ["config", name, "show", "--start"] => Ok(DistroArgs::ConfigShow {
+            name: distro(name)?.into(),
+        }),
+        ["config", name, "set", file, "--start"] => Ok(DistroArgs::ConfigSet {
+            name: distro(name)?.into(),
+            file: value(file, "configuration file")?.into(),
+        }),
+        ["config", ..] => Err(invalid(
+            "guest configuration requires DISTRO {show|set FILE} --start to authorize a start if needed",
+        )),
+        ["settings", name, "show"] => Ok(DistroArgs::SettingsShow {
+            name: distro(name)?.into(),
+        }),
+        ["settings", name, "set", file] => Ok(DistroArgs::SettingsSet {
+            name: distro(name)?.into(),
+            file: value(file, "settings file")?.into(),
+        }),
         ["export", name, file, "--vhd"] => Ok(DistroArgs::Export {
             name: distro(name)?.to_owned(),
             file: value(file, "export path")?.into(),
@@ -179,7 +251,7 @@ pub fn distro_command(words: &[&str]) -> io::Result<DistroArgs> {
             })
         }
         _ => Err(invalid(
-            "expected distro list, show, set-default, export, or import",
+            "invalid distribution command; see wsl-pilot --help",
         )),
     }
 }
@@ -275,6 +347,62 @@ pub fn disk(words: &[&str]) -> io::Result<DiskArgs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_distro_management_without_implicit_destructive_operations() {
+        assert_eq!(
+            distro_command(&["install", "Debian"]).unwrap(),
+            DistroArgs::Install {
+                name: "Debian".into()
+            }
+        );
+        assert_eq!(
+            distro_command(&[
+                "clone",
+                "School Arch",
+                "Lab Arch",
+                r"D:\WSL Profiles\Lab Arch"
+            ])
+            .unwrap(),
+            DistroArgs::Clone {
+                source: "School Arch".into(),
+                name: "Lab Arch".into(),
+                install: r"D:\WSL Profiles\Lab Arch".into()
+            },
+        );
+        assert_eq!(
+            distro_command(&[
+                "config",
+                "School Arch",
+                "set",
+                r"D:\New Config\wsl.conf",
+                "--start"
+            ])
+            .unwrap(),
+            DistroArgs::ConfigSet {
+                name: "School Arch".into(),
+                file: r"D:\New Config\wsl.conf".into()
+            },
+        );
+        assert_eq!(
+            distro_command(&["unregister", "School Arch", "--yes"]).unwrap(),
+            DistroArgs::Unregister {
+                name: "School Arch".into()
+            },
+        );
+        for flags in [
+            &["install", "Debian", "--launch"][..],
+            &["clone", "Source", "Destination"],
+            &["move", "Arch", "--shutdown"],
+            &["unregister", "School Arch"],
+            &["unregister", "--all", "--yes"],
+            &["config", "Arch", "show"],
+            &["config", "Arch", "set", "wsl.conf"],
+            &["settings", "Arch", "set", "--reset"],
+        ] {
+            assert!(distro_command(flags).is_err(), "{flags:?}");
+        }
+    }
 
     #[test]
     fn parses_startup_disk_rules_without_mount_or_global_detach_options() {

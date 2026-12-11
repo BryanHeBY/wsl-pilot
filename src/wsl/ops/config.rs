@@ -309,15 +309,15 @@ pub fn serialize_wsl_conf(conf: &WslConf, version_meta: &WslVersionMeta) -> Stri
 // ===== Core Operations =====
 
 // Read /etc/wsl.conf from a distribution
-pub async fn get_wsl_conf(executor: &WslCommandExecutor, distro_name: &str) -> WslConf {
+pub async fn get_wsl_conf(distro_name: &str) -> WslConf {
     trace!("Reading wsl.conf for '{}'", distro_name);
-    let result = executor.execute_command(&["-d", distro_name, "-e", "cat", "/etc/wsl.conf"]).await;
-
-    if result.success && !result.output.trim().is_empty() {
-        parse_wsl_conf(&result.output)
-    } else {
-        trace!("wsl.conf not found or empty for '{}', using defaults", distro_name);
-        WslConf::default()
+    match wsl_pilot::pilot::distro_cli::read_guest_config(distro_name).await {
+        Ok(Some(contents)) => parse_wsl_conf(&contents),
+        Ok(None) => WslConf::default(),
+        Err(error) => {
+            warn!(%error, distro_name, "Could not read wsl.conf");
+            WslConf::default()
+        }
     }
 }
 
@@ -358,7 +358,7 @@ pub async fn validate_wsl_conf(
                     // Also try `command -v` for built-in commands
                     let check2 = executor.execute_command(&[
                         "-d", distro_name, "-u", "root", "-e", "sh", "-c",
-                        &format!("command -v {}", cmd_path)
+                        "command -v \"$1\"", "wsl-pilot", cmd_path
                     ]).await;
                     if !check2.success {
                         result.success = false;
@@ -485,40 +485,15 @@ pub async fn check_wsl_version_support(executor: &WslCommandExecutor) -> WslVers
 
 // Save wsl.conf to a distribution
 pub async fn save_wsl_conf(
-    executor: &WslCommandExecutor,
     distro_name: &str,
     conf: &WslConf,
     version_meta: &WslVersionMeta,
 ) -> Result<(), String> {
     info!("Saving wsl.conf for '{}'", distro_name);
 
-    // 1. Create backup
-    let backup_result = executor.execute_command(&[
-        "-d", distro_name, "-u", "root", "-e", "sh", "-c",
-        "[ -f /etc/wsl.conf ] && cp /etc/wsl.conf /etc/wsl.conf.bak || true"
-    ]).await;
-
-    if !backup_result.success {
-        warn!("Failed to create backup of wsl.conf for '{}': {:?}", distro_name, backup_result.error);
-        // Continue anyway - backup failure shouldn't block save
-    }
-
-    // 2. Serialize the configuration (filter unsupported sections)
     let content = serialize_wsl_conf(conf, version_meta);
-
-    // 3. Write to file using heredoc
-
-    let write_cmd = format!(
-        "cat << 'WSLCONF_EOF' > /etc/wsl.conf\n{}\nWSLCONF_EOF",
-        content.trim_end()
-    );
-
-    let write_result = executor.execute_command(&[
-        "-d", distro_name, "-u", "root", "-e", "sh", "-c", &write_cmd
-    ]).await;
-
-    if !write_result.success {
-        let err = write_result.error.unwrap_or_else(|| "Unknown error".to_string());
+    if let Err(error) = wsl_pilot::pilot::distro_cli::write_guest_config(distro_name, &content).await {
+        let err = error.to_string();
         error!("Failed to save wsl.conf for '{}': {}", distro_name, err);
         return Err(err);
     }

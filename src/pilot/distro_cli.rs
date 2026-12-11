@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Explicit distribution inventory, defaults, and archive operations for the
-//! foreground CLI. No managed instance is stopped, restarted, or unregistered.
+//! Distribution operations for the foreground CLI.
 
 use std::{
     ffi::OsString,
@@ -16,6 +15,36 @@ pub enum DistroCommand {
     SetDefault(String),
     Export(ExportSpec),
     Import(ImportSpec),
+    Install {
+        name: String,
+    },
+    Clone {
+        source: String,
+        name: String,
+        install: PathBuf,
+    },
+    Move {
+        name: String,
+        destination: PathBuf,
+    },
+    Unregister {
+        name: String,
+    },
+    Shutdown,
+    ConfigShow {
+        name: String,
+    },
+    ConfigSet {
+        name: String,
+        file: PathBuf,
+    },
+    SettingsShow {
+        name: String,
+    },
+    SettingsSet {
+        name: String,
+        file: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,7 +216,7 @@ fn confirmed_stopped(name: &str, ready: &[String], running: &[String]) -> io::Re
     if !ready.iter().any(|n| n == name) || running.iter().any(|n| n == name) {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "distribution is running or busy; stop it explicitly before exporting",
+            "distribution is running or busy; stop it explicitly before proceeding",
         ));
     }
     Ok(())
@@ -196,6 +225,71 @@ fn confirmed_stopped(name: &str, ready: &[String], running: &[String]) -> io::Re
 fn default_args(name: &str) -> io::Result<Vec<OsString>> {
     validate_name(name)?;
     Ok(vec!["--set-default".into(), name.into()])
+}
+
+fn install_args(name: &str) -> io::Result<Vec<OsString>> {
+    validate_name(name)?;
+    Ok(vec![
+        "--install".into(),
+        "--distribution".into(),
+        name.into(),
+        "--no-launch".into(),
+    ])
+}
+
+fn move_args(name: &str, destination: &Path) -> io::Result<Vec<OsString>> {
+    validate_name(name)?;
+    Ok(vec![
+        "--manage".into(),
+        name.into(),
+        "--move".into(),
+        destination.as_os_str().to_os_string(),
+    ])
+}
+
+fn unregister_args(name: &str) -> io::Result<Vec<OsString>> {
+    validate_name(name)?;
+    Ok(vec!["--unregister".into(), name.into()])
+}
+
+fn windows_failure_kind(code: Option<i32>, detail: &str) -> io::ErrorKind {
+    let codes = detail.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    if matches!(
+        code.map(|v| v as u32),
+        Some(5 | 740 | 0x80070005 | 0x800702e4)
+    ) || codes.into_iter().any(|word| {
+        [
+            "E_ACCESSDENIED",
+            "ERROR_ACCESS_DENIED",
+            "ERROR_ELEVATION_REQUIRED",
+            "0x80070005",
+            "0x800702e4",
+        ]
+        .iter()
+        .any(|known| word.eq_ignore_ascii_case(known))
+    }) {
+        io::ErrorKind::PermissionDenied
+    } else {
+        io::ErrorKind::Other
+    }
+}
+
+fn empty_listing(args: &[&str], code: Option<i32>, detail: &str) -> bool {
+    if !matches!(args, LIST_QUIET | LIST_READY | LIST_RUNNING)
+        || windows_failure_kind(code, detail) == io::ErrorKind::PermissionDenied
+    {
+        return false;
+    }
+    matches!(code.map(|v| v as u32), Some(0x80040301 | 0x80040302))
+        || detail
+            .lines()
+            .filter_map(|line| line.trim().rsplit('/').next())
+            .any(|code| {
+                matches!(
+                    code,
+                    "WSL_E_DEFAULT_DISTRO_NOT_FOUND" | "WSL_E_DISTRO_NOT_FOUND"
+                )
+            })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -356,7 +450,9 @@ impl Drop for ExportStage {
 }
 
 #[cfg(windows)]
-pub use windows_backend::execute;
+pub(super) use windows_backend::native_shutdown;
+#[cfg(windows)]
+pub use windows_backend::{execute, read_guest_config, write_guest_config};
 
 #[cfg(windows)]
 mod windows_backend {
@@ -373,6 +469,7 @@ mod windows_backend {
         process::{Command, Output, Stdio},
         time::Duration,
     };
+    use tokio::io::AsyncWriteExt;
     use windows::{
         Win32::{
             Storage::FileSystem::{FILE_SHARE_READ, GetDiskFreeSpaceExW},
@@ -421,10 +518,11 @@ mod windows_backend {
             .into_iter()
             .find(|s| !s.is_empty())
             .unwrap_or("no further details");
-        Err(io::Error::other(format!(
-            "WSL {action} failed ({}): {detail}",
-            output.status
-        )))
+        let kind = windows_failure_kind(output.status.code(), &format!("{stderr}\n{stdout}"));
+        Err(io::Error::new(
+            kind,
+            format!("WSL {action} failed ({}): {detail}", output.status),
+        ))
     }
 
     async fn query(system: &Path, args: &[&str]) -> io::Result<String> {
@@ -433,6 +531,17 @@ mod windows_backend {
         let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WSL inventory timed out"))??;
+        if !output.status.success() {
+            let decode = super::super::wsl::decode_output;
+            let detail = format!(
+                "{}\n{}",
+                decode(&output.stdout).unwrap_or_default(),
+                decode(&output.stderr).unwrap_or_default()
+            );
+            if empty_listing(args, output.status.code(), &detail) {
+                return Ok(String::new());
+            }
+        }
         super::super::wsl::decode_output(&ensure_success(output, "inventory", true)?.stdout)
     }
 
@@ -442,6 +551,12 @@ mod windows_backend {
             return Ok(Vec::new());
         }
         parse_verbose(&query(system, LIST_VERBOSE).await?, &names)
+    }
+
+    async fn require_stopped(system: &Path, name: &str) -> io::Result<()> {
+        let ready = parse_quiet(&query(system, LIST_READY).await?)?;
+        let running = parse_quiet(&query(system, LIST_RUNNING).await?)?;
+        confirmed_stopped(name, &ready, &running)
     }
 
     fn local_path(path: &Path) -> bool {
@@ -548,9 +663,7 @@ mod windows_backend {
         let name = selected.name.clone();
         // Names-only inventory is independent of localized verbose state
         // text. Without --all, WSL excludes otherwise busy registrations.
-        let ready = parse_quiet(&query(system, LIST_READY).await?)?;
-        let running = parse_quiet(&query(system, LIST_RUNNING).await?)?;
-        confirmed_stopped(&name, &ready, &running)?;
+        require_stopped(system, &name).await?;
         let destination = output_path.clone();
         let bytes = tokio::task::spawn_blocking(move || -> io::Result<u64> {
             let source = super::super::disks::registered_disk(&name)?;
@@ -613,9 +726,10 @@ mod windows_backend {
         // for the operator to inspect rather than deleting a partial import.
         let output = wsl(system).args(args).output().await?;
         ensure_success(output, "import", true).map_err(|error| {
-            io::Error::other(format!(
-                "{error}; the new directory was left for inspection"
-            ))
+            io::Error::new(
+                error.kind(),
+                format!("{error}. The new directory was left for inspection"),
+            )
         })?;
         let verified = read_inventory(system).await.map_err(|error| {
             io::Error::other(format!(
@@ -639,6 +753,258 @@ mod windows_backend {
         Ok(
             json!({"kind":"distro-imported","distro":entry,"install":spec.install.to_string_lossy()}),
         )
+    }
+
+    async fn install(system: &Path, name: &str) -> io::Result<Value> {
+        let args = install_args(name)?;
+        new_name(&read_inventory(system).await?, name)?;
+        let output = ensure_success(wsl(system).args(args).output().await?, "install", true)?;
+        let rows = read_inventory(system).await?;
+        // Store-backed packages can finish installing before the first launch registers the distro.
+        let entry = rows.iter().find(|row| row.name == name);
+        let detail = super::super::wsl::decode_output(&output.stdout)?;
+        Ok(json!({"kind":"distro-installed","name":name,"distro":entry,"detail":detail.trim()}))
+    }
+
+    async fn clone_distro(
+        system: &Path,
+        source: &str,
+        name: &str,
+        install: PathBuf,
+    ) -> io::Result<Value> {
+        let rows = read_inventory(system).await?;
+        exact(&rows, source)?;
+        new_name(&rows, name)?;
+        let install = destination(&install)?;
+        let stage = ExportStage::new(install.parent().expect("normalized destination parent"))?;
+        export(
+            system,
+            ExportSpec {
+                name: source.into(),
+                file: stage.file.clone(),
+                vhd: true,
+            },
+        )
+        .await?;
+        let imported = import(
+            system,
+            ImportSpec {
+                name: name.into(),
+                install,
+                file: stage.file.clone(),
+                version: Some(2),
+                vhd: true,
+            },
+        )
+        .await?;
+        Ok(
+            json!({"kind":"distro-cloned","source":source,"distro":imported["distro"],"install":imported["install"]}),
+        )
+    }
+
+    async fn move_distro(system: &Path, name: &str, target: &Path) -> io::Result<Value> {
+        let rows = read_inventory(system).await?;
+        if exact(&rows, name)?.version != 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native move requires WSL 2",
+            ));
+        }
+        let target = destination(target)?;
+        let args = move_args(name, &target)?;
+        require_stopped(system, name).await?;
+        // MoveDistribution also checks for a running instance while holding the WSL service lock.
+        ensure_success(wsl(system).args(args).output().await?, "move", true)?;
+        let disk = super::super::disks::registered_disk(name)?;
+        if fs::canonicalize(&disk)?.parent() != Some(fs::canonicalize(&target)?.as_path()) {
+            return Err(io::Error::other(
+                "WSL reported success, but the registered disk is outside the requested destination",
+            ));
+        }
+        Ok(json!({"kind":"distro-moved","name":name,"destination":target.to_string_lossy()}))
+    }
+
+    async fn unregister(system: &Path, name: &str) -> io::Result<Value> {
+        let args = unregister_args(name)?;
+        exact(&read_inventory(system).await?, name)?;
+        require_stopped(system, name).await?;
+        ensure_success(wsl(system).args(args).output().await?, "unregister", true)?;
+        let names = parse_quiet(&query(system, LIST_QUIET).await?)?;
+        if names.iter().any(|current| current == name) {
+            return Err(io::Error::other(
+                "WSL reported success, but the distribution is still registered",
+            ));
+        }
+        Ok(json!({"kind":"distro-unregistered","name":name}))
+    }
+
+    pub(in super::super) async fn native_shutdown() -> io::Result<()> {
+        let system = system_dir()?;
+        let output = tokio::time::timeout(
+            Duration::from_secs(45),
+            wsl(&system).arg("--shutdown").kill_on_drop(true).output(),
+        )
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
+        ensure_success(output, "shutdown", true)?;
+        if !parse_quiet(&query(&system, LIST_RUNNING).await?)?.is_empty() {
+            return Err(io::Error::other(
+                "Windows still reports running distributions after shutdown",
+            ));
+        }
+        Ok(())
+    }
+
+    const READ_GUEST_CONFIG: &str = r#"if [ -e /etc/wsl.conf ]; then
+    printf 'present\n'
+    exec cat -- /etc/wsl.conf
+elif [ -L /etc/wsl.conf ]; then
+    echo 'wsl.conf is a broken symbolic link' >&2
+    exit 1
+else
+    printf 'absent\n'
+fi"#;
+
+    const WRITE_GUEST_CONFIG: &str = r#"set -eu
+umask 022
+exec 9>/run/wsl-pilot-guest-config.lock
+flock -x 9
+test ! -L /etc/wsl.conf
+if [ -e /etc/wsl.conf ]; then
+    test -f /etc/wsl.conf
+fi
+tmp=$(mktemp /etc/.wsl-pilot-conf.XXXXXXXXXX)
+backup=
+trap 'rm -f -- "$tmp"; if [ -n "$backup" ]; then rm -f -- "$backup"; fi' EXIT
+if [ -e /etc/wsl.conf ]; then
+    backup=$(mktemp /etc/.wsl-pilot-conf.XXXXXXXXXX)
+    cp -p -- /etc/wsl.conf "$backup"
+    cp -p -- "$backup" "$tmp"
+else
+    chmod 0644 "$tmp"
+fi
+cat > "$tmp"
+test "$(wc -c < "$tmp")" -eq "$1"
+if [ -n "$backup" ]; then
+    mv -fT -- "$backup" /etc/wsl.conf.bak
+fi
+mv -fT -- "$tmp" /etc/wsl.conf"#;
+
+    fn guest_config_command(name: &str, script: &str) -> io::Result<tokio::process::Command> {
+        validate_name(name)?;
+        let mut command = wsl(&system_dir()?);
+        command.args([
+            "--distribution",
+            name,
+            "--user",
+            "root",
+            "--exec",
+            "/bin/sh",
+            "-c",
+            script,
+        ]);
+        command.kill_on_drop(true);
+        Ok(command)
+    }
+
+    pub async fn read_guest_config(name: &str) -> io::Result<Option<String>> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(20),
+            guest_config_command(name, READ_GUEST_CONFIG)?.output(),
+        )
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
+        let raw = ensure_success(output, "read /etc/wsl.conf", false)?.stdout;
+        let text = String::from_utf8(raw).map_err(io::Error::other)?;
+        if text == "absent\n" {
+            return Ok(None);
+        }
+        text.strip_prefix("present\n")
+            .map(|contents| Some(contents.to_owned()))
+            .ok_or_else(|| malformed("could not recognize the guest configuration response"))
+    }
+
+    pub async fn write_guest_config(name: &str, contents: &str) -> io::Result<()> {
+        let mut child = guest_config_command(name, WRITE_GUEST_CONFIG)?
+            .args(["wsl-pilot", &contents.len().to_string()])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().expect("piped guest configuration input");
+        let copy = async move {
+            input.write_all(contents.as_bytes()).await?;
+            input.shutdown().await
+        };
+        let (written, output) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(copy, child.wait_with_output())
+        })
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+        ensure_success(output?, "write /etc/wsl.conf", false)?;
+        written
+    }
+
+    async fn guest_config(system: &Path, name: &str, file: Option<&Path>) -> io::Result<Value> {
+        use super::super::{
+            client,
+            protocol::{Actual, Operation},
+        };
+
+        let contents = file
+            .map(|file| {
+                let input = crate::config_text::read_text_only(file)?.replace("\r\n", "\n");
+                if input.contains('\0') {
+                    return Err(invalid("guest configuration contains a NUL byte"));
+                }
+                ini::Ini::load_from_str_noescape(&input)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                Ok::<_, io::Error>(input)
+            })
+            .transpose()?;
+        exact(&read_inventory(system).await?, name)?;
+        let (status, _) = client::status(client::request(name, Operation::Start).await?)?;
+        if status.actual != Actual::Running {
+            return Err(io::Error::other(
+                "Windows did not confirm the distribution is running",
+            ));
+        }
+        let contents = if let Some(contents) = contents {
+            write_guest_config(name, &contents).await?;
+            Some(contents)
+        } else {
+            read_guest_config(name).await?
+        };
+        Ok(
+            json!({"kind":"distro-config","name":name,"file_exists":contents.is_some(),"contents":contents}),
+        )
+    }
+
+    async fn instance_settings(
+        system: &Path,
+        name: &str,
+        file: Option<&Path>,
+    ) -> io::Result<Value> {
+        use crate::profile::instances::{self, InstancePatch};
+
+        let path = instances::path()?;
+        let patch = file
+            .map(|file| {
+                let input = crate::config_text::read_text_only(file)?;
+                InstancePatch::parse(&input)
+            })
+            .transpose()?;
+        let rows = read_inventory(system).await?;
+        exact(&rows, name)?;
+        if let Some(patch) = patch {
+            instances::update(&path, |container| {
+                patch.apply(container.instances.entry(name.to_owned()).or_default());
+                true
+            })?;
+        }
+        let settings = instances::read(&path)?
+            .instances
+            .remove(name)
+            .unwrap_or_default();
+        Ok(json!({"kind":"distro-settings","name":name,"settings":settings}))
     }
 
     #[cfg(test)]
@@ -676,6 +1042,28 @@ mod windows_backend {
             DistroCommand::SetDefault(name) => set_default(&system, &name).await,
             DistroCommand::Export(spec) => export(&system, spec).await,
             DistroCommand::Import(spec) => import(&system, spec).await,
+            DistroCommand::Install { name } => install(&system, &name).await,
+            DistroCommand::Clone {
+                source,
+                name,
+                install,
+            } => clone_distro(&system, &source, &name, install).await,
+            DistroCommand::Move { name, destination } => {
+                move_distro(&system, &name, &destination).await
+            }
+            DistroCommand::Unregister { name } => unregister(&system, &name).await,
+            DistroCommand::Shutdown => {
+                super::super::client::shutdown().await?;
+                Ok(json!({"kind":"wsl-shutdown"}))
+            }
+            DistroCommand::ConfigShow { name } => guest_config(&system, &name, None).await,
+            DistroCommand::ConfigSet { name, file } => {
+                guest_config(&system, &name, Some(&file)).await
+            }
+            DistroCommand::SettingsShow { name } => instance_settings(&system, &name, None).await,
+            DistroCommand::SettingsSet { name, file } => {
+                instance_settings(&system, &name, Some(&file)).await
+            }
         }
     }
 }
@@ -684,6 +1072,70 @@ mod windows_backend {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn native_lifecycle_commands_use_exact_arguments_and_never_install_with_launch()
+    -> io::Result<()> {
+        let name = "Pilot & guest 磁盘";
+        let target = Path::new(r"C:\Pilot & test\New guest");
+        assert_eq!(
+            install_args(name)?,
+            ["--install", "--distribution", name, "--no-launch"].map(OsString::from)
+        );
+        assert_eq!(
+            move_args(name, target)?,
+            ["--manage", name, "--move", target.to_str().unwrap()].map(OsString::from)
+        );
+        assert_eq!(
+            unregister_args(name)?,
+            ["--unregister", name].map(OsString::from)
+        );
+        for invalid in ["--shutdown", "\nOther", "name\"breakout"] {
+            assert!(install_args(invalid).is_err());
+            assert!(move_args(invalid, target).is_err());
+            assert!(unregister_args(invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_empty_inventory_does_not_mask_access_denied_or_arbitrary_failures() {
+        use io::ErrorKind::*;
+        assert!(empty_listing(LIST_QUIET, Some(0x80040301_u32 as i32), ""));
+        assert!(empty_listing(
+            LIST_RUNNING,
+            Some(-1),
+            "Name unavailable\nError code: Wsl/WSL_E_DISTRO_NOT_FOUND"
+        ));
+        assert!(!empty_listing(
+            LIST_VERBOSE,
+            Some(-1),
+            "Wsl/WSL_E_DISTRO_NOT_FOUND"
+        ));
+        assert!(!empty_listing(
+            LIST_QUIET,
+            Some(5),
+            "Wsl/WSL_E_DISTRO_NOT_FOUND"
+        ));
+        assert!(!empty_listing(
+            LIST_QUIET,
+            Some(-1),
+            "Could not enumerate distributions"
+        ));
+        assert_eq!(
+            windows_failure_kind(Some(0x800702e4_u32 as i32), ""),
+            PermissionDenied
+        );
+        assert_eq!(
+            windows_failure_kind(Some(-1), "Wsl/Service/E_ACCESSDENIED"),
+            PermissionDenied
+        );
+        assert_eq!(
+            windows_failure_kind(Some(-1), "Wsl/Service/ERROR_ACCESS_DENIED"),
+            PermissionDenied
+        );
+        assert_eq!(windows_failure_kind(Some(-1), "a different failure"), Other);
+    }
 
     #[test]
     fn inventory_pauses_on_concurrent_or_ambiguous_results() -> io::Result<()> {

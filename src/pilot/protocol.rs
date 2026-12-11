@@ -30,6 +30,7 @@ pub enum Operation {
     Keepalive(bool),
     LoginStartup(bool),
     Compact,
+    Shutdown,
     Logon { session: i64, legacy: bool },
 }
 
@@ -41,14 +42,18 @@ impl Request {
                 "unsupported WSL Pilot IPC version",
             ));
         }
+        if self.operation == Operation::Shutdown && self.distro.is_empty() {
+            return Ok(());
+        }
         if self.distro.trim() != self.distro
             || self.distro.is_empty()
             || self.distro.contains(char::is_control)
             || self.distro.len() > 512
+            || self.operation == Operation::Shutdown
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid distribution name",
+                "invalid distribution scope for operation",
             ));
         }
         Ok(())
@@ -65,6 +70,7 @@ pub struct Response {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Body {
+    Shutdown,
     State {
         status: Status,
     },

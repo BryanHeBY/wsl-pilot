@@ -70,6 +70,13 @@ mod windows_cli {
             ["distro", args @ ..] => {
                 return distro_command(cli_args::distro_command(args)?, json).await;
             }
+            ["shutdown", "--yes"] => return distro_command(DistroArgs::Shutdown, json).await,
+            ["shutdown", ..] => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected shutdown --yes",
+                ));
+            }
             ["disk", disk_args @ ..] => {
                 return disk_command(cli_args::disk(disk_args)?, json).await;
             }
@@ -172,6 +179,23 @@ mod windows_cli {
             DistroArgs::List => DistroCommand::List,
             DistroArgs::Detail(name) => DistroCommand::Detail(name),
             DistroArgs::SetDefault(name) => DistroCommand::SetDefault(name),
+            DistroArgs::Install { name } => DistroCommand::Install { name },
+            DistroArgs::Clone {
+                source,
+                name,
+                install,
+            } => DistroCommand::Clone {
+                source,
+                name,
+                install,
+            },
+            DistroArgs::Move { name, destination } => DistroCommand::Move { name, destination },
+            DistroArgs::Unregister { name } => DistroCommand::Unregister { name },
+            DistroArgs::Shutdown => DistroCommand::Shutdown,
+            DistroArgs::ConfigShow { name } => DistroCommand::ConfigShow { name },
+            DistroArgs::ConfigSet { name, file } => DistroCommand::ConfigSet { name, file },
+            DistroArgs::SettingsShow { name } => DistroCommand::SettingsShow { name },
+            DistroArgs::SettingsSet { name, file } => DistroCommand::SettingsSet { name, file },
             DistroArgs::Export { name, file, vhd } => {
                 DistroCommand::Export(ExportSpec { name, file, vhd })
             }

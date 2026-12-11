@@ -11,7 +11,7 @@ pub mod instances;
 pub mod models;
 pub mod debug;
 pub mod mount;
-pub mod text;
+pub use wsl_pilot::config_text as text;
 
 pub use models::*;
 pub use debug::DebugConfig;
@@ -33,8 +33,9 @@ impl ConfigManager {
     }
 
     pub fn get_instances_path() -> PathBuf {
-        let home_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        wsl_pilot::profile::config_dir(&home_dir).join("instances.toml")
+        wsl_pilot::profile::instances::path().unwrap_or_else(|_| {
+            wsl_pilot::profile::config_dir(std::path::Path::new(".")).join("instances.toml")
+        })
     }
 
     fn get_network_config_path() -> PathBuf {
@@ -293,44 +294,40 @@ impl ConfigManager {
         instances::load_instances(&Self::get_instances_path())
     }
 
-    fn save_instances_to_disk(path: &std::path::Path, container: &InstancesContainer) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        instances::save_instances_to_disk(path, container)
-    }
-
     pub fn get_instance_config(&self, distro_name: &str) -> DistroInstanceConfig {
-        let mut container = Self::load_instances();
-        if let Some(config) = container.instances.get(distro_name) {
-            config.clone()
-        } else {
-            // Initialize with default if not found
-            let default_config = DistroInstanceConfig::default();
-            container.instances.insert(distro_name.to_string(), default_config.clone());
-            // Save immediately as requested
-            let _ = self.update_instance_config(distro_name, default_config.clone());
-            default_config
+        if let Some(config) = Self::load_instances().instances.remove(distro_name) {
+            return config;
         }
+        let mut config = DistroInstanceConfig::default();
+        let _ = instances::update(&Self::get_instances_path(), |container| {
+            use std::collections::hash_map::Entry;
+            match container.instances.entry(distro_name.to_owned()) {
+                Entry::Occupied(entry) => {
+                    config = entry.get().clone();
+                    false
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(config.clone());
+                    true
+                }
+            }
+        });
+        config
     }
 
     pub fn update_instance_config(&self, distro_name: &str, config: DistroInstanceConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut container = Self::load_instances();
-        container.instances.insert(distro_name.to_string(), config);
-        container.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
-        container.common.setting_version = INSTANCES_VERSION;
-
-        let path = Self::get_instances_path();
-        Self::save_instances_to_disk(&path, &container)?;
+        instances::update(&Self::get_instances_path(), |container| {
+            container.instances.insert(distro_name.to_owned(), config);
+            true
+        })?;
         info!("Instance configuration for '{}' saved successfully", distro_name);
         Ok(())
     }
 
     pub fn remove_instance_config(&self, distro_name: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut container = Self::load_instances();
-        if container.instances.remove(distro_name).is_some() {
-            container.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
-            let path = Self::get_instances_path();
-            Self::save_instances_to_disk(&path, &container)?;
-            info!("Removed instance configuration for '{}'", distro_name);
-        }
+        instances::update(&Self::get_instances_path(), |container| {
+            container.instances.remove(distro_name).is_some()
+        })?;
         Ok(())
     }
 
@@ -340,11 +337,10 @@ impl ConfigManager {
     }
 
     pub fn update_cached_distros(&self, distros: Vec<CachedDistro>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut container = Self::load_instances();
-        container.last_distros = distros;
-        container.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
-        let path = Self::get_instances_path();
-        Self::save_instances_to_disk(&path, &container)?;
+        instances::update(&Self::get_instances_path(), |container| {
+            container.last_distros = distros;
+            true
+        })?;
         Ok(())
     }
 

@@ -88,23 +88,3 @@ pub fn migrate_config(config: &mut Config) {
     config.application.setting_version = SETTINGS_VERSION as u8;
     info!("Configuration migration complete, current version: v{}", SETTINGS_VERSION);
 }
-
-pub fn migrate_instances_config(container: &mut super::InstancesContainer) {
-    let old_version = container.common.setting_version;
-    
-    if old_version >= super::INSTANCES_VERSION {
-        return;
-    }
-
-    info!("Detected instances configuration version v{}, upgrading to v{}...", old_version, super::INSTANCES_VERSION);
-
-    if old_version < 2 {
-        info!("Upgrading instances config to v2: adding terminal-proxy field (default enabled), distro-notes (default empty)");
-        for instance in container.instances.values_mut() {
-            instance.distro_notes = String::new();
-        }
-    }
-    
-    container.common.setting_version = super::INSTANCES_VERSION;
-    info!("Instances configuration migration complete, current version: v{}", super::INSTANCES_VERSION);
-}

@@ -53,7 +53,7 @@ pub async fn handle_configs_clicked(
     let version_meta = check_wsl_version_support(&executor).await;
 
     // 2. Read wsl.conf
-    let conf = get_wsl_conf(&executor, &name).await;
+    let conf = get_wsl_conf(&name).await;
 
     // 3. Update UI
     let _ = slint::invoke_from_event_loop(move || {
@@ -227,7 +227,7 @@ pub async fn handle_save_wsl_config(
     }
 
     // 2. Save
-    match save_wsl_conf(&executor, &name, &conf, &meta).await {
+    match save_wsl_conf(&name, &conf, &meta).await {
         Ok(_) => {
             let ah_inner = ah.clone();
             let name_inner = name.clone();

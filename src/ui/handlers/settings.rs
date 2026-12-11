@@ -478,45 +478,23 @@ pub fn setup(app: &AppWindow, app_handle: slint::Weak<AppWindow>, app_state: Arc
         let as_ptr = as_ptr.clone();
         let ah = app_handle.clone();
         tokio::spawn(async move {
-            let executor = {
-                let state = as_ptr.lock().await;
-                state.distro_manager.executor().clone()
-            };
-            
-            // Execute wsl --shutdown
-            let result = executor.shutdown_wsl().await;
-            
-            if !result.success {
-                error!("Failed to shutdown WSL: {}", result.error.unwrap_or_default());
-            } else {
-                let check_result = executor.list_distros().await;
-                let mut all_stopped = true;
-                if check_result.success {
-                    if let Some(distros) = check_result.data {
-                        for d in distros {
-                            if d.status != crate::wsl::models::WslStatus::Stopped {
-                                all_stopped = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if all_stopped {
+            let message = match wsl_pilot::pilot::client::shutdown().await {
+                Ok(()) => {
                     let state = as_ptr.lock().await;
                     state.distro_manager.mark_all_distros_stopped().await;
+                    i18n::t("dialog.stop_wsl_success")
                 }
-                
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(app) = ah.upgrade() {
-                        if all_stopped {
-                            app.set_current_message(i18n::t("dialog.stop_wsl_success").into());
-                        } else {
-                            app.set_current_message("wsl --shutdown executed, but not all distributions are stopped.".into());
-                        }
-                        app.set_show_message_dialog(true);
-                    }
-                });
-            }
+                Err(error) => {
+                    error!(%error, "Failed to shut down WSL");
+                    error.to_string()
+                }
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = ah.upgrade() {
+                    app.set_current_message(message.into());
+                    app.set_show_message_dialog(true);
+                }
+            });
         });
     });
 }

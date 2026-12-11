@@ -297,7 +297,7 @@ impl<B: Backend> Actor<B> {
             Operation::Status => {
                 self.status.actual = self.backend.observe().await;
             }
-            Operation::Watch | Operation::Snapshot | Operation::Compact => {
+            Operation::Watch | Operation::Snapshot | Operation::Compact | Operation::Shutdown => {
                 unreachable!("handled by the caller")
             }
         }
@@ -1043,6 +1043,74 @@ mod tests {
         later_start.await??;
         assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
         assert!(!journal::read(&path, false)?.pending_stop);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_disarms_retries_and_defers_a_new_wire_start_until_native_completion()
+    -> io::Result<()> {
+        use crate::pilot::protocol::{self, Body, Response};
+        use crate::pilot::server::Registry;
+
+        let dir = tempfile::tempdir()?;
+        let journal_path = dir.path().join("fixture");
+        let fake = Arc::new(Fake::default());
+        fake.running.store(true, Ordering::SeqCst);
+        let client = start(fake.clone(), journal_path.clone(), false)?;
+        client.apply(Operation::Keepalive(true)).await?;
+        wait(&client, |s| s.keepalive == Keepalive::Running).await?;
+        fake.running.store(false, Ordering::SeqCst);
+        fake.crash.notify_one();
+        wait(&client, |s| s.keepalive == Keepalive::Retrying).await?;
+
+        let registry = Arc::new(Registry::default());
+        registry
+            .distributions
+            .write()
+            .await
+            .insert("fixture".into(), client.clone());
+        let (native_started, reached_native) = oneshot::channel();
+        let (native_done, finish_native) = oneshot::channel();
+        let shutdown = tokio::spawn({
+            let registry = registry.clone();
+            async move {
+                registry
+                    .shutdown_with(async {
+                        native_started.send(()).map_err(channel_closed)?;
+                        finish_native.await.map_err(channel_closed)
+                    })
+                    .await
+            }
+        });
+        reached_native.await.map_err(channel_closed)?;
+        assert_eq!(client.subscribe().borrow().actual, Actual::Stopped);
+        assert_eq!(client.subscribe().borrow().keepalive, Keepalive::Waiting);
+        assert_eq!(fake.live.load(Ordering::SeqCst), 0);
+        assert!(journal::read(&journal_path, false)?.preferences.keepalive);
+
+        let (mut pipe, server) = tokio::io::duplex(4096);
+        let request_handler = tokio::spawn(async move { registry.handle(server).await });
+        protocol::write(
+            &mut pipe,
+            &protocol::Request {
+                version: protocol::VERSION,
+                distro: "fixture".into(),
+                operation: Operation::Start,
+            },
+        )
+        .await?;
+        time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.spawns.load(Ordering::SeqCst), 1);
+
+        native_done.send(()).map_err(channel_closed)?;
+        shutdown.await.map_err(io::Error::other)??;
+        let result: Response = protocol::read(&mut pipe).await?;
+        assert!(
+            matches!(result.body, Body::Accepted { status, .. } if status.actual == Actual::Running)
+        );
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+        request_handler.await.map_err(io::Error::other)??;
         Ok(())
     }
 

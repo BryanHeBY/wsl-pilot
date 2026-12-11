@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod instances;
+
 pub fn config_dir(home: &Path) -> PathBuf {
     let current = home.join(".wsl-pilot");
     let legacy = home.join(".wsldashboard");

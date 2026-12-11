@@ -17,6 +17,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct Registry {
     pub(super) distributions: RwLock<HashMap<String, Client>>,
+    lifecycle: RwLock<()>,
 }
 
 impl Registry {
@@ -32,6 +33,24 @@ impl Registry {
         if let Err(error) = req.validate() {
             return send(&mut stream, failure("bad-request", &error.to_string())).await;
         }
+        if req.operation == Operation::Shutdown {
+            #[cfg(windows)]
+            let body = match self
+                .shutdown_with(super::distro_cli::native_shutdown())
+                .await
+            {
+                Ok(()) => Body::Shutdown,
+                Err(error) => failure("cannot-shutdown", &error.to_string()),
+            };
+            #[cfg(not(windows))]
+            let body = failure("cannot-shutdown", "WSL shutdown requires Windows");
+            return send(&mut stream, body).await;
+        }
+
+        let _lifecycle = match req.operation {
+            Operation::Watch | Operation::Snapshot => None,
+            _ => Some(self.lifecycle.read().await),
+        };
         let actor = self.distributions.read().await.get(&req.distro).cloned();
         let Some(actor) = actor else {
             return send(
@@ -76,6 +95,49 @@ impl Registry {
             }
         };
         send(&mut stream, result).await
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) async fn shutdown_with(
+        &self,
+        native: impl std::future::Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        use protocol::{Activity, Actual};
+        use tokio::task::JoinSet;
+
+        let _lifecycle = self.lifecycle.write().await;
+        let actors = self.distributions.read().await;
+        for (name, actor) in &*actors {
+            if actor.subscribe().borrow().operation == Activity::Compacting {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("{name} is being compacted"),
+                ));
+            }
+        }
+        let mut stops = JoinSet::new();
+        for (name, actor) in &*actors {
+            let name = name.clone();
+            let actor = actor.clone();
+            stops.spawn(async move {
+                actor.apply(Operation::Stop).await?;
+                if actor.subscribe().borrow().actual == Actual::Stopped {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!(
+                        "Windows did not confirm {name} stopped"
+                    )))
+                }
+            });
+        }
+        let mut stopped = Ok(());
+        while let Some(result) = stops.join_next().await {
+            if stopped.is_ok() {
+                stopped = result.map_err(io::Error::other).and_then(|result| result);
+            }
+        }
+        stopped?;
+        native.await
     }
 }
 

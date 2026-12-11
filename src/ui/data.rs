@@ -697,7 +697,6 @@ fn get_distro_sort_rank(name: &str) -> usize {
 // the cached order is kept to avoid accidentally wiping drag-and-drop ordering data.
 fn sync_last_distros_cache(distros: &[crate::wsl::models::WslDistro]) {
     let path = crate::config::ConfigManager::get_instances_path();
-    let mut container = crate::config::instances::load_instances(&path);
 
     let installed_names: std::collections::HashSet<String> =
         crate::utils::registry::get_wsl_distros_from_reg()
@@ -705,33 +704,28 @@ fn sync_last_distros_cache(distros: &[crate::wsl::models::WslDistro]) {
             .map(|d| d.name)
             .collect();
 
-    // 1. Remove stale distros that no longer exist (based on the registry set)
-    container.last_distros.retain(|d| installed_names.contains(&d.name));
-
-    // 2. Append newly discovered distros (to the end)
-    let existing_names: std::collections::HashSet<String> =
-        container.last_distros.iter().map(|d| d.name.clone()).collect();
-    for d in distros {
-        if !existing_names.contains(&d.name) {
-            container.last_distros.push(crate::config::models::CachedDistro {
-                name: d.name.clone(),
-                status: format!("{:?}", d.status),
-                version: format!("{:?}", d.version),
-                is_default: d.is_default,
-            });
+    if let Err(e) = crate::config::instances::update(&path, |container| {
+        container.last_distros.retain(|d| installed_names.contains(&d.name));
+        let existing_names: std::collections::HashSet<String> =
+            container.last_distros.iter().map(|d| d.name.clone()).collect();
+        for d in distros {
+            if !existing_names.contains(&d.name) {
+                container.last_distros.push(crate::config::models::CachedDistro {
+                    name: d.name.clone(),
+                    status: format!("{:?}", d.status),
+                    version: format!("{:?}", d.version),
+                    is_default: d.is_default,
+                });
+            }
         }
-    }
-
-    // 3. Update running status and is_default
-    for cached in container.last_distros.iter_mut() {
-        if let Some(live) = distros.iter().find(|d| d.name == cached.name) {
-            cached.status = format!("{:?}", live.status);
-            cached.is_default = live.is_default;
+        for cached in &mut container.last_distros {
+            if let Some(live) = distros.iter().find(|d| d.name == cached.name) {
+                cached.status = format!("{:?}", live.status);
+                cached.is_default = live.is_default;
+            }
         }
-    }
-
-    container.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
-    if let Err(e) = crate::config::instances::save_instances_to_disk(&path, &container) {
+        true
+    }) {
         tracing::error!("Failed to sync last_distros cache: {}", e);
     }
 }
@@ -740,18 +734,15 @@ fn sync_last_distros_cache(distros: &[crate::wsl::models::WslDistro]) {
 // Moves the element at `from_index` to `to_index` in `last_distros` array.
 pub fn save_distro_order(from_index: usize, to_index: usize) {
     let path = crate::config::ConfigManager::get_instances_path();
-    let mut container = crate::config::instances::load_instances(&path);
-
-    let len = container.last_distros.len();
-    if from_index >= len || to_index >= len || from_index == to_index {
-        return;
-    }
-
-    let item = container.last_distros.remove(from_index);
-    container.last_distros.insert(to_index, item);
-
-    container.common.modify_time = chrono::Utc::now().timestamp_millis().to_string();
-    if let Err(e) = crate::config::instances::save_instances_to_disk(&path, &container) {
+    if let Err(e) = crate::config::instances::update(&path, |container| {
+        let len = container.last_distros.len();
+        if from_index >= len || to_index >= len || from_index == to_index {
+            return false;
+        }
+        let item = container.last_distros.remove(from_index);
+        container.last_distros.insert(to_index, item);
+        true
+    }) {
         tracing::error!("Failed to save distro order: {}", e);
     }
 }
