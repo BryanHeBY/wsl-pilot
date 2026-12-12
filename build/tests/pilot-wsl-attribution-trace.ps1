@@ -72,8 +72,11 @@ function Format-PilotAttributionCommand([string]$Image, [string]$CommandLine, [s
                 ForEach-Object { $_.Groups[1].Value }) -join ' '
             return "inventory $switches"
         }
-        if ($arguments -match '^(--terminate|-t|--shutdown|--status|--version|--help|--import|--unregister|--system)(?:\s|$)') {
-            return "$($Matches[1]) fixture=$($arguments -match [regex]::Escape($Fixture))"
+        if ($arguments -match '^(--terminate|-t|--shutdown|--status|--version|--help|--import|--unregister|--set-default|-s|--system)(?:\s|$)') {
+            $option = $Matches[1]
+            $name = [regex]::Escape($Fixture)
+            $hasFixture = $arguments -match "(?i)(?:^|\s)(?:`"$name`"|$name)(?=\s|$)"
+            return "$option fixture=$hasFixture"
         }
         $target = 'default-distro'
         if ($arguments -match '(?:^|\s)(?:--distribution|-d)\s+(?:"([^"]+)"|(\S+))') {
@@ -97,7 +100,19 @@ function Format-PilotAttributionCommand([string]$Image, [string]$CommandLine, [s
     return 'parent-image-only'
 }
 
-function Stop-PilotAttributionTrace {
+function Complete-PilotAttributionEvidence([int]$WslCount, [int]$FixtureLaunchCount, [bool]$ManualLaunchObserved, [switch]$RequireManualLaunch) {
+    Write-PilotAttributionMarker 'trace-end' @{
+        wsl_processes = $WslCount
+        decoded_fixture_launches = $FixtureLaunchCount
+        decoded_manual_launch = $ManualLaunchObserved
+        incomplete_test = !$RequireManualLaunch
+    }
+    if ($RequireManualLaunch -and ($WslCount -eq 0 -or !$ManualLaunchObserved)) {
+        throw 'Complete attribution requires the known manual WSL launch PID and decoded fixture argv.'
+    }
+}
+
+function Stop-PilotAttributionTrace([Nullable[uint32]]$ManualLaunchPid, [switch]$RequireManualLaunch) {
     if (!$script:pilotTraceStarted) { return }
     $log = & logman.exe stop 'NT Kernel Logger' -ets
     $script:pilotTraceStarted = $false
@@ -114,13 +129,17 @@ function Stop-PilotAttributionTrace {
     }
     $wsls = 0
     $fixtureLaunches = 0
+    $manualLaunchObserved = $false
     foreach ($process in $processes) {
         $known[$process.ProcessId] = $process
         if ($process.Rundown -or $process.Image -notmatch '^(?:wsl|wslhost|wsl-pilot|wsl-pilot-gui)\.exe$') { continue }
         $command = Format-PilotAttributionCommand $process.Image $process.CommandLine $script:pilotTraceFixture
         if ($process.Image -ieq 'wsl.exe') {
             $wsls++
-            if ($command -match '^guest-launch target=fixture ') { $fixtureLaunches++ }
+            if ($command -match '^guest-launch target=fixture ') {
+                $fixtureLaunches++
+                if ($ManualLaunchPid -and $process.ProcessId -eq $ManualLaunchPid) { $manualLaunchObserved = $true }
+            }
         }
         $ancestors = @()
         $ancestorId = $process.ParentId
@@ -132,8 +151,6 @@ function Stop-PilotAttributionTrace {
         $eventProcess = if ($process.EventProcessId) { $known[$process.EventProcessId].Image }
         Write-Host ("{0:o} PROCESS child={1}/{2} parents={3} event-process={4}/{5} kind={6}" -f $process.Utc, $process.ProcessId, $process.Image, ($ancestors -join '<-'), $process.EventProcessId, $eventProcess, $command)
     }
-    if ($wsls -eq 0 -or $fixtureLaunches -eq 0) {
-        throw "Attribution requires decoded WSL argv, including the known fixture launch. process_events=$($processes.Count) wsl_processes=$wsls fixture_launches=$fixtureLaunches"
-    }
-    Write-PilotAttributionMarker 'trace-end' @{ wsl_processes = $wsls; decoded_fixture_launches = $fixtureLaunches }
+    Complete-PilotAttributionEvidence -WslCount $wsls -FixtureLaunchCount $fixtureLaunches `
+        -ManualLaunchObserved $manualLaunchObserved -RequireManualLaunch:$RequireManualLaunch
 }

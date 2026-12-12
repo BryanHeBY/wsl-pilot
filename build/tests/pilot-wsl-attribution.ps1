@@ -21,6 +21,8 @@ $distro = "PilotAttr-$Mode-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
 $root = Join-Path $env:RUNNER_TEMP $distro
 $tar = Join-Path $root 'ubuntu-base.tar.gz'
 $distroRoot = Join-Path $root 'distro'
+$defaultGuard = "$distro-default-control"
+$defaultGuardRoot = Join-Path $root 'default-control'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $taskName = "WSL Pilot ($sid)"
 $journalRoot = Join-Path $env:LOCALAPPDATA 'WSL Pilot/intent'
@@ -47,6 +49,35 @@ function Read-PilotFixtureStatus {
         throw "Invalid status response for $distro. $reply"
     }
     return $response.status
+}
+
+# These are registry-only reads on a disposable hosted runner; they do not start WSL.
+function Get-PilotWslRegistrations {
+    $lxss = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+    if (-not (Test-Path -LiteralPath $lxss)) { return }
+    foreach ($key in Get-ChildItem -LiteralPath $lxss) {
+        $entry = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
+        if ($entry.DistributionName) {
+            [pscustomobject]@{ Id = $key.PSChildName; Name = [string]$entry.DistributionName }
+        }
+    }
+}
+
+function Get-PilotWslDefault {
+    $lxss = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+    if (-not (Test-Path -LiteralPath $lxss)) { return $null }
+    $rootEntry = Get-ItemProperty -LiteralPath $lxss -ErrorAction Stop
+    if (!$rootEntry.DefaultDistribution) { return $null }
+    $matches = @(Get-PilotWslRegistrations | Where-Object { $_.Id -ieq [string]$rootEntry.DefaultDistribution })
+    if ($matches.Count -ne 1) { throw 'Windows points to a missing or ambiguous WSL default; fixture is not isolated.' }
+    return $matches[0]
+}
+
+function Assert-PilotNonDefaultFixture([string]$ExpectedDefaultId) {
+    $current = Get-PilotWslDefault
+    if (!$current -or $current.Id -ine $ExpectedDefaultId -or $current.Name -ieq $distro) {
+        throw 'The WSL default changed or points at the test target; the fixture is not isolated.'
+    }
 }
 
 function Read-WindowsFixtureState {
@@ -103,6 +134,7 @@ function Wait-Fixture([string]$Stage, [scriptblock]$Check) {
 
 function Assert-StoppedSample {
     Write-PilotAttributionMarker -Label 'stop-sample-begin' -Data @{ mode = $Mode }
+    Assert-PilotNonDefaultFixture $controlledDefault.Id
     $status = Read-PilotFixtureStatus
     $windows = Read-WindowsFixtureState
     Write-PilotAttributionMarker -Label 'stop-sample' -Data @{
@@ -129,6 +161,9 @@ function Assert-StoppedSample {
 $stage = 'fixture setup'
 $traceAttempted = $false
 $importAttempted = $false
+$guardImportAttempted = $false
+$controlledDefault = $null
+$manualLaunchPid = $null
 $appProcess = $null
 $manual = $null
 $failure = $null
@@ -140,21 +175,49 @@ try {
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $tar).Hash -cne 'C1E67EF7B17A6300E136118BD1DC04725009CB376C1AAD10ABCF8CD453628D58') {
         throw 'Ubuntu Base digest mismatch.'
     }
-    $importAttempted = $true
-    $importReply = & $cliPath distro import $distro $distroRoot $tar --version 1 --json
-    if ($LASTEXITCODE -ne 0 -or ($importReply | ConvertFrom-Json).kind -cne 'distro-imported') {
-        throw "Installed CLI import failed. $importReply"
-    }
-    if ((Read-WindowsFixtureState) -cne 'stopped') { throw 'Import started the WSL 1 fixture.' }
-
-    $stage = 'starting attribution trace'
+    $stage = 'starting attribution trace before any import'
     $traceAttempted = $true
     Start-PilotAttributionTrace -Directory $root -Fixture $distro
+    $stage = 'isolating the default WSL distribution'
+    if (@(Get-PilotWslRegistrations | Where-Object { $_.Name -iin @($distro, $defaultGuard) }).Count -ne 0) {
+        throw 'A generated fixture name already exists; refusing to change or unregister it.'
+    }
+    $controlledDefault = Get-PilotWslDefault
+    if (!$controlledDefault) {
+        $guardImportAttempted = $true
+        Write-PilotAttributionMarker -Label 'default-control-import-begin' -Data @{ mode = $Mode }
+        & $wslPath --import $defaultGuard $defaultGuardRoot $tar --version 1
+        if ($LASTEXITCODE -ne 0) { throw 'Could not import the disposable WSL default control.' }
+        $controlledDefault = Get-PilotWslDefault
+        if (!$controlledDefault) {
+            & $wslPath --set-default $defaultGuard
+            if ($LASTEXITCODE -ne 0) { throw 'Could not select the disposable WSL default control.' }
+            $controlledDefault = Get-PilotWslDefault
+        }
+        if (!$controlledDefault -or $controlledDefault.Name -ine $defaultGuard) {
+            throw 'The disposable default control was not selected; refusing to change an existing default.'
+        }
+    }
+    Assert-PilotNonDefaultFixture $controlledDefault.Id
+    $stage = 'importing and checking the non-default WSL fixture'
+    $importAttempted = $true
+    Write-PilotAttributionMarker -Label 'fixture-import-begin' -Data @{ mode = $Mode; target_default = $false }
+    $importReply = & $cliPath distro import $distro $distroRoot $tar --version 1 --json
+    $importCode = $LASTEXITCODE
+    Write-PilotAttributionMarker -Label 'fixture-import-return' -Data @{ mode = $Mode; exit_code = $importCode }
+    if ($importCode -ne 0 -or ($importReply | ConvertFrom-Json).kind -cne 'distro-imported') {
+        throw 'Installed CLI import did not return a successful distro-imported reply.'
+    }
+    Assert-PilotNonDefaultFixture $controlledDefault.Id
+    $importState = Read-WindowsFixtureState
+    Write-PilotAttributionMarker -Label 'fixture-import-state' -Data @{ mode = $Mode; windows = $importState; target_default = $false }
+    if ($importState -cne 'stopped') { throw "The non-default WSL fixture was $importState after import; the initiating process is not established." }
     Write-PilotAttributionMarker -Label 'fixture-registered' -Data @{ mode = $Mode; distro = $distro }
 
     $stage = 'manual WSL start and offline status'
     $manual = Start-Process -FilePath $wslPath -ArgumentList @('--distribution', $distro, '--exec', 'sleep', '300') -WindowStyle Hidden -PassThru
-    Write-PilotAttributionMarker -Label 'manual-launch' -Data @{ mode = $Mode; pid = $manual.Id }
+    $manualLaunchPid = $manual.Id
+    Write-PilotAttributionMarker -Label 'manual-launch' -Data @{ mode = $Mode; pid = $manualLaunchPid }
     Wait-Fixture 'manual WSL start' {
         $status = Read-PilotFixtureStatus
         if ($status.background_running -cne $false -or $status.keepalive -cne 'background-not-running' -or
@@ -254,6 +317,7 @@ try {
     }
 
     $stage = 'active CLI Stop'
+    Assert-PilotNonDefaultFixture $controlledDefault.Id
     Assert-FixtureState (Read-PilotFixtureStatus) 'running' 'running' $true
     if ((Read-WindowsFixtureState) -cne 'running') { throw 'Windows did not confirm Running directly before Stop.' }
     Write-PilotAttributionMarker -Label 'before-stop' -Data @{ mode = $Mode; manualPid = $manual.Id }
@@ -303,7 +367,7 @@ try {
 } finally {
     if ($traceAttempted) {
         try {
-            Stop-PilotAttributionTrace
+            Stop-PilotAttributionTrace -ManualLaunchPid $manualLaunchPid -RequireManualLaunch:(!$failure)
         } catch {
             $cleanupFailure = $_
             Write-Warning "Could not finish attribution trace. $($_.Exception.Message)"
@@ -323,10 +387,15 @@ try {
         if (!$cleanupFailure) { $cleanupFailure = $_ }
         Write-Warning "Could not clean up the original Pilot processes. $($_.Exception.Message)"
     }
-    if ($importAttempted) {
+    $createdFixtures = @()
+    if ($importAttempted) { $createdFixtures += $distro }
+    if ($guardImportAttempted) { $createdFixtures += $defaultGuard }
+    foreach ($createdFixture in $createdFixtures) {
         try {
-            & $wslPath --unregister $distro
-            if ($LASTEXITCODE -ne 0) { throw "Could not unregister the disposable fixture $distro." }
+            if (@(Get-PilotWslRegistrations | Where-Object { $_.Name -ieq $createdFixture }).Count -eq 1) {
+                & $wslPath --unregister $createdFixture
+                if ($LASTEXITCODE -ne 0) { throw "Could not unregister the disposable fixture $createdFixture." }
+            }
         } catch {
             if (!$cleanupFailure) { $cleanupFailure = $_ }
             Write-Warning $_.Exception.Message
